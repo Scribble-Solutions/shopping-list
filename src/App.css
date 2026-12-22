@@ -275,3 +275,8 @@ h2 { font-size: 1.2rem; margin: 0 0 10px; }
 .pick-button { width: 100%; text-align: left; font: inherit; cursor: pointer; }
 .btn-chip-selected { outline: 3px solid var(--primary-dark, #1d4ed8); }
 .template-preview { max-height: 30vh; overflow-y: auto; margin: 8px 0; }
+
+/* Template view: small Rename button beside the hint, out of the way of the title. */
+.template-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.template-meta-row .hint { margin: 0; }
+.btn-rename { padding: 6px 14px; font-size: 0.95rem; flex: none; }

@@ -133,9 +133,16 @@ export function saveVoiceDraft(key: string, lines: string[]): void {
 /* Templates saved or opened on this phone (the templates themselves live in the cloud). */
 export interface SavedTemplate {
   token: string;
+  /** Name as last seen from the server. */
   name: string;
   items: number;
   savedAt: number;
+  /**
+   * Name chosen on this phone while the server could not be updated yet
+   * (sl_rename_template not installed). Shown instead of "name" until the
+   * server reports the same name or a rename reaches the server.
+   */
+  customName?: string;
 }
 
 const TEMPLATES_KEY = "sl.templates";
@@ -150,10 +157,27 @@ export function loadTemplates(): SavedTemplate[] {
   }
 }
 
-export function rememberTemplate(t: Omit<SavedTemplate, "savedAt">): void {
+/** The name to show for a saved template (a local rename wins until the server catches up). */
+export function templateDisplayName(t: SavedTemplate): string {
+  return t.customName?.trim() ? t.customName : t.name;
+}
+
+/** Local rename override for a template, if any. */
+export function templateCustomName(token: string): string | undefined {
+  const c = loadTemplates().find((x) => x.token === token)?.customName?.trim();
+  return c ? c : undefined;
+}
+
+export function rememberTemplate(t: Omit<SavedTemplate, "savedAt" | "customName">): void {
   try {
-    const list = loadTemplates().filter((x) => x.token !== t.token);
-    list.unshift({ ...t, savedAt: Date.now() });
+    const all = loadTemplates();
+    const prev = all.find((x) => x.token === t.token);
+    const list = all.filter((x) => x.token !== t.token);
+    const entry: SavedTemplate = { token: t.token, name: t.name, items: t.items, savedAt: Date.now() };
+    // Keep a local rename unless the server now has that same name.
+    const custom = prev?.customName?.trim();
+    if (custom && custom !== t.name.trim()) entry.customName = custom;
+    list.unshift(entry);
     localStorage.setItem(TEMPLATES_KEY, JSON.stringify(list.slice(0, 50)));
   } catch {
     /* ignore */
@@ -163,6 +187,40 @@ export function rememberTemplate(t: Omit<SavedTemplate, "savedAt">): void {
 export function forgetTemplate(token: string): void {
   try {
     localStorage.setItem(TEMPLATES_KEY, JSON.stringify(loadTemplates().filter((x) => x.token !== token)));
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * Rename a template on this phone.
+ * synced = true: the server accepted the new name, so store it as the name and drop any override.
+ * synced = false: the server could not be updated yet, so keep a local customName override.
+ */
+export function renameSavedTemplate(
+  token: string,
+  name: string,
+  synced: boolean,
+  fallback?: { name: string; items: number },
+): void {
+  try {
+    const n = name.trim().replace(/\s+/g, " ").slice(0, 80);
+    if (!n) return;
+    const all = loadTemplates();
+    const idx = all.findIndex((x) => x.token === token);
+    const next: SavedTemplate =
+      idx >= 0 ? { ...all[idx] } : { token, name: fallback?.name ?? n, items: fallback?.items ?? 0, savedAt: Date.now() };
+    if (synced) {
+      next.name = n;
+      delete next.customName;
+    } else if (n === next.name.trim()) {
+      delete next.customName;
+    } else {
+      next.customName = n;
+    }
+    if (idx >= 0) all[idx] = next;
+    else all.unshift(next);
+    localStorage.setItem(TEMPLATES_KEY, JSON.stringify(all.slice(0, 50)));
   } catch {
     /* ignore */
   }

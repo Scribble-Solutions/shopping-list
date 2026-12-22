@@ -64,14 +64,22 @@ export const api = {
   createTemplate: (name: string, items: string[]) =>
     rpc<Template>("sl_create_template", { p_name: name, p_items: items }),
   getTemplate: (token: string) => rpc<Template>("sl_get_template", { p_token: token }),
+  renameTemplate: (token: string, name: string) => rpc<Template>("sl_rename_template", { p_token: token, p_name: name }),
   applyTemplateToStore: (token: string, storeId: string | null, templateToken: string) =>
     rpc<Snapshot>("sl_apply_template_to_store", { p_token: token, p_store_id: storeId, p_template_token: templateToken }),
 };
+
+/** True when the server does not have this RPC yet (migration not run). */
+export function isMissingFunctionError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e);
+  return /PGRST202|could not find the function|schema cache/i.test(msg);
+}
 
 export function friendlyError(e: unknown): string {
   const msg = e instanceof Error ? e.message : String(e);
   if (msg.includes("LIST_NOT_FOUND")) return "This list link was not found. It may have been deleted.";
   if (msg.includes("TEMPLATE_NOT_FOUND")) return "This template link was not found.";
+  if (msg.includes("NAME_REQUIRED")) return "Please type a name.";
   if (msg.includes("TEMPLATE_EMPTY")) return "There is nothing to save in this template yet.";
   if (msg.includes("NOT_CONFIGURED")) return "The list service is not set up yet.";
   if (msg.includes("STORE_NOT_FOUND")) return "That store was not found. It may have been deleted.";

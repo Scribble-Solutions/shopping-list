@@ -537,8 +537,30 @@ begin
 end
 $$;
 
+-- Rename a template (anyone holding its share link). Name: trimmed, non-empty, max 80 chars.
+create or replace function public.sl_rename_template(p_token text, p_name text) returns jsonb
+language plpgsql volatile security definer set search_path = public as $$
+declare v_row public.sl_templates;
+begin
+  if p_token is null or char_length(p_token) < 16 or char_length(p_token) > 64 then
+    raise exception 'TEMPLATE_NOT_FOUND' using errcode = 'P0002';
+  end if;
+  update public.sl_templates
+     set name = public.sl_clean_name(p_name, 80)
+   where share_token = p_token
+  returning * into v_row;
+  if v_row.id is null then
+    raise exception 'TEMPLATE_NOT_FOUND' using errcode = 'P0002';
+  end if;
+  return jsonb_build_object('id', v_row.id, 'share_token', v_row.share_token, 'name', v_row.name,
+                            'items', v_row.items, 'created_at', v_row.created_at);
+end
+$$;
+
 revoke all on function public.sl_purge_old_checked(uuid), public.sl_clean_template_items(jsonb) from public, anon, authenticated;
 revoke all on function public.sl_create_template(text, jsonb), public.sl_get_template(text),
   public.sl_apply_template_to_store(text, uuid, text) from public;
 grant execute on function public.sl_create_template(text, jsonb), public.sl_get_template(text),
   public.sl_apply_template_to_store(text, uuid, text) to anon, authenticated;
+revoke all on function public.sl_rename_template(text, text) from public;
+grant execute on function public.sl_rename_template(text, text) to anon, authenticated;

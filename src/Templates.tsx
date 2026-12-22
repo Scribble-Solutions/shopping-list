@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import QRCode from "qrcode";
-import { api, friendlyError } from "./lib/api";
+import { api, friendlyError, isMissingFunctionError } from "./lib/api";
 import type { Snapshot, Store, Template } from "./lib/api";
 import { appBaseUrl, shareLink, templateLink } from "./lib/share";
 import {
@@ -11,7 +11,10 @@ import {
   loadTemplates,
   rememberList,
   rememberTemplate,
+  renameSavedTemplate,
   saveActive,
+  templateCustomName,
+  templateDisplayName,
 } from "./lib/storage";
 import type { SavedTemplate } from "./lib/storage";
 
@@ -196,11 +199,98 @@ export function SaveTemplateModal({
   );
 }
 
+/* ---------------- Rename Template modal ---------------- */
+
+/**
+ * Rename on the server when sl_rename_template exists; otherwise keep the new
+ * name on this phone only (local override) so renaming works right away.
+ */
+async function renameTemplateNow(token: string, name: string, fallback: { name: string; items: number }): Promise<string> {
+  const n = name.trim().replace(/\s+/g, " ").slice(0, 80);
+  try {
+    const t = await api.renameTemplate(token, n);
+    const saved = (t && typeof t.name === "string" && t.name) || n;
+    renameSavedTemplate(token, saved, true, fallback);
+    return saved;
+  } catch (e) {
+    if (!isMissingFunctionError(e)) throw e;
+    renameSavedTemplate(token, n, false, fallback);
+    return n;
+  }
+}
+
+export function RenameTemplateModal({
+  token,
+  currentName,
+  items,
+  onClose,
+  onRenamed,
+}: {
+  token: string;
+  currentName: string;
+  items: number;
+  onClose: () => void;
+  onRenamed: (name: string) => void;
+}) {
+  const [value, setValue] = useState(currentName);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    const n = value.trim();
+    if (!n || busy) return;
+    if (n === currentName) {
+      onClose();
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const saved = await renameTemplateNow(token, n, { name: currentName, items });
+      onRenamed(saved);
+      onClose();
+    } catch (err) {
+      setError(friendlyError(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <SimpleModal title="Rename Template" onClose={onClose}>
+      <form onSubmit={save}>
+        <label className="field-label" htmlFor="rename-template-name">
+          Template name
+        </label>
+        <input
+          id="rename-template-name"
+          className="input input-block"
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          autoComplete="off"
+          maxLength={80}
+          autoFocus
+        />
+        {error && <p className="error">{error}</p>}
+        <div className="modal-actions">
+          <button type="submit" className="btn btn-primary" disabled={!value.trim() || busy}>
+            {busy ? "Saving…" : "Save"}
+          </button>
+          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={busy}>
+            Cancel
+          </button>
+        </div>
+      </form>
+    </SimpleModal>
+  );
+}
+
 /* ---------------- Templates screen (#/templates) ---------------- */
 
 export function TemplatesScreen({ header }: { header: React.ReactNode }) {
   const [list, setList] = useState<SavedTemplate[]>(loadTemplates);
   const [editing, setEditing] = useState(false);
+  const [renaming, setRenaming] = useState<SavedTemplate | null>(null);
   return (
     <>
       {header}
@@ -226,7 +316,7 @@ export function TemplatesScreen({ header }: { header: React.ReactNode }) {
             {list.map((t) => (
               <li key={t.token} className="list-card-row">
                 <a className="pick-card template-card" href={"#/t/" + t.token}>
-                  <span className="pick-title">{t.name}</span>
+                  <span className="pick-title">{templateDisplayName(t)}</span>
                   <span className="pick-sub">{itemsLabel(Number(t.items) || 0)}</span>
                   <span className="hub-arrow" aria-hidden="true">
                     ›
@@ -234,6 +324,9 @@ export function TemplatesScreen({ header }: { header: React.ReactNode }) {
                 </a>
                 {editing && (
                   <div className="row-actions">
+                    <button type="button" className="btn btn-secondary" onClick={() => setRenaming(t)}>
+                      Rename
+                    </button>
                     <button
                       type="button"
                       className="btn btn-secondary"
@@ -251,6 +344,15 @@ export function TemplatesScreen({ header }: { header: React.ReactNode }) {
           </ul>
         )}
       </main>
+      {renaming && (
+        <RenameTemplateModal
+          token={renaming.token}
+          currentName={templateDisplayName(renaming)}
+          items={Number(renaming.items) || 0}
+          onClose={() => setRenaming(null)}
+          onRenamed={() => setList(loadTemplates())}
+        />
+      )}
     </>
   );
 }
@@ -277,6 +379,7 @@ export function TemplateView({ token, header }: { token: string; header: React.R
   const [listChecked, setListChecked] = useState(false);
   const [mode, setMode] = useState<Mode>("view");
   const [storeName, setStoreName] = useState("");
+  const [renaming, setRenaming] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -286,8 +389,11 @@ export function TemplateView({ token, header }: { token: string; header: React.R
       .then((t) => {
         if (!alive) return;
         const items = templateItems(t);
-        setTpl({ ...t, items });
         rememberTemplate({ token: t.share_token, name: t.name, items: items.length });
+        // If this phone renamed the template while the server could not be updated,
+        // keep showing the local name until the server has it.
+        const local = templateCustomName(t.share_token);
+        setTpl({ ...t, items, name: local ?? t.name });
       })
       .catch((e) => alive && setError(friendlyError(e)))
       .finally(() => alive && setLoading(false));
@@ -456,7 +562,14 @@ export function TemplateView({ token, header }: { token: string; header: React.R
               <h1 className="store-heading">📄 {tpl.name}</h1>
               <span className="count">{itemsLabel(tpl.items.length)}</span>
             </section>
-            <p className="hint">Template (not tied to any store)</p>
+            <div className="template-meta-row">
+              <p className="hint">Template (not tied to any store)</p>
+              {mode === "view" && (
+                <button type="button" className="btn btn-quiet btn-rename" onClick={() => setRenaming(true)}>
+                  Rename
+                </button>
+              )}
+            </div>
 
             {mode === "view" && (
               <div className="stack-actions">
@@ -544,6 +657,15 @@ export function TemplateView({ token, header }: { token: string; header: React.R
           </>
         )}
       </main>
+      {tpl && renaming && (
+        <RenameTemplateModal
+          token={tpl.share_token}
+          currentName={tpl.name}
+          items={tpl.items.length}
+          onClose={() => setRenaming(false)}
+          onRenamed={(name) => setTpl((cur) => (cur ? { ...cur, name } : cur))}
+        />
+      )}
     </>
   );
 }
