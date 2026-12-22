@@ -17,6 +17,10 @@ import {
   templateDisplayName,
 } from "./lib/storage";
 import type { SavedTemplate } from "./lib/storage";
+import { cleanNotes, loadLocalNotes, notesRpcKnownMissing, saveLocalNotes, setNotesRpcMissing } from "./lib/storage";
+import { t as strings, useT } from "./lib/i18n";
+import type { Strings } from "./lib/i18n";
+import { TranslateButton, useTranslator } from "./Translate";
 
 const STARTER_STORES = ["Costco", "Maxi", "IGA", "Pharmacy"];
 
@@ -41,8 +45,55 @@ function go(hash: string) {
   window.location.hash = hash;
 }
 
-export function itemsLabel(items: number): string {
-  return items === 1 ? "1 item" : items + " items";
+export function itemsLabel(items: number, t: Strings): string {
+  return t.itemsLabel(items);
+}
+
+function starterLabel(n: string, t: Strings): string {
+  return n === "Pharmacy" ? t.pharmacy : n;
+}
+
+/**
+ * Notes for a template: the server value when the server supports notes
+ * (migration_template_notes.sql installed), otherwise the copy kept on this phone.
+ * Local notes not yet sent to the server (pending) win until they are synced.
+ */
+export function resolveNotes(token: string, t: Template): { notes: string; serverSupports: boolean } {
+  const serverSupports = typeof t.notes === "string";
+  const local = loadLocalNotes(token);
+  if (!serverSupports) return { notes: local?.notes ?? "", serverSupports };
+  if (local?.pending) return { notes: local.notes, serverSupports };
+  return { notes: t.notes ?? "", serverSupports };
+}
+
+export async function saveTemplateNotes(token: string, notes: string): Promise<{ notes: string; synced: boolean }> {
+  const n = cleanNotes(notes);
+  if (!notesRpcKnownMissing()) {
+    try {
+      const r = await api.updateTemplateNotes(token, n);
+      setNotesRpcMissing(false);
+      const saved = typeof r?.notes === "string" ? r.notes : n;
+      saveLocalNotes(token, saved, false);
+      return { notes: saved, synced: true };
+    } catch (e) {
+      if (!isMissingFunctionError(e)) throw e;
+      setNotesRpcMissing(true);
+    }
+  }
+  saveLocalNotes(token, n, true);
+  return { notes: n, synced: false };
+}
+
+/** Send notes kept on this phone to the server once the notes migration is installed. */
+async function syncPendingNotes(token: string, serverSupports: boolean): Promise<void> {
+  const local = loadLocalNotes(token);
+  if (!serverSupports || !local?.pending || notesRpcKnownMissing()) return;
+  try {
+    await api.updateTemplateNotes(token, local.notes);
+    saveLocalNotes(token, local.notes, false);
+  } catch {
+    /* still pending; try again next time */
+  }
 }
 
 /** Accept a template from the server, tolerating the earlier store-grouped shape. */
@@ -77,9 +128,10 @@ export function buildTemplateItems(snap: Snapshot, includeChecked: boolean, only
 
 async function shareTemplateLink(t: { share_token: string; name: string }, setMsg: (s: string) => void) {
   const url = templateLink(t.share_token);
-  const r = await shareLink("Shopping List template: " + t.name, "Shopping list template “" + t.name + "”", url);
-  if (r === "copied") setMsg("Template link copied! You can paste it into a message.");
-  else if (r === "failed") setMsg("Could not copy automatically. Link: " + url);
+  const s = strings();
+  const r = await shareLink(s.templateShareTitle(t.name), s.templateShareText(t.name), url);
+  if (r === "copied") setMsg(s.templateLinkCopied);
+  else if (r === "failed") setMsg(s.couldNotCopy + url);
   else setMsg("");
 }
 
@@ -101,6 +153,9 @@ export function SaveTemplateModal({
   const [error, setError] = useState("");
   const [saved, setSaved] = useState<Template | null>(null);
   const [msg, setMsg] = useState("");
+  const [notes, setNotes] = useState("");
+  const [notesLocalOnly, setNotesLocalOnly] = useState(false);
+  const t = useT();
 
   const items = buildTemplateItems(snap, includeChecked, onlyStoreId);
 
@@ -111,9 +166,37 @@ export function SaveTemplateModal({
     setBusy(true);
     setError("");
     try {
-      const t = await api.createTemplate(n, items);
+      const noteText = cleanNotes(notes);
+      let t: Template;
+      if (noteText && notesRpcKnownMissing()) {
+        t = await api.createTemplate(n, items);
+      } else {
+        try {
+          t = await api.createTemplate(n, items, noteText);
+          if (noteText) setNotesRpcMissing(false);
+        } catch (err) {
+          // Database without template notes yet: save without notes, keep notes on this phone.
+          if (!noteText || !isMissingFunctionError(err)) throw err;
+          setNotesRpcMissing(true);
+          t = await api.createTemplate(n, items);
+        }
+      }
       const list = templateItems(t);
       rememberTemplate({ token: t.share_token, name: t.name, items: list.length });
+      if (noteText) {
+        if (typeof t.notes === "string" && t.notes === noteText) {
+          saveLocalNotes(t.share_token, noteText, false);
+        } else if (typeof t.notes === "string") {
+          // Server supports notes but did not store them on create: update them.
+          const r = await saveTemplateNotes(t.share_token, noteText);
+          setNotesLocalOnly(!r.synced);
+          t = { ...t, notes: noteText };
+        } else {
+          saveLocalNotes(t.share_token, noteText, true);
+          setNotesLocalOnly(true);
+          t = { ...t, notes: noteText };
+        }
+      }
       setSaved({ ...t, items: list });
     } catch (err) {
       setError(friendlyError(err));
@@ -124,21 +207,22 @@ export function SaveTemplateModal({
 
   if (saved) {
     return (
-      <SimpleModal title="Template Saved" onClose={onClose}>
+      <SimpleModal title={t.templateSaved} onClose={onClose}>
         <p className="saved-note">
-          ✓ “{saved.name}” is saved ({itemsLabel(saved.items.length)}). You can find it any time under <strong>Templates</strong> on the Home screen.
+          {t.savedNoteA(saved.name)}{itemsLabel(saved.items.length, t)}{t.savedNoteB}<strong>{t.templates}</strong>{t.savedNoteC}
         </p>
         <div className="stack-actions">
           <button type="button" className="btn btn-share btn-big" onClick={() => void shareTemplateLink(saved, setMsg)}>
-            ↗ Share Template
+            {t.shareTemplate}
           </button>
           <a className="btn btn-secondary" href={"#/t/" + saved.share_token} onClick={onClose}>
-            Open Template
+            {t.openTemplate}
           </a>
           <button type="button" className="btn btn-primary" onClick={onClose}>
-            Done
+            {t.done}
           </button>
         </div>
+        {notesLocalOnly && <p className="hint">{t.notesLocalOnly}</p>}
         {msg && (
           <p className="hint" role="status">
             {msg}
@@ -149,33 +233,45 @@ export function SaveTemplateModal({
   }
 
   return (
-    <SimpleModal title="Save as Template" onClose={onClose}>
+    <SimpleModal title={t.saveTemplateTitle} onClose={onClose}>
       <p className="hint">
         {onlyStoreId
-          ? "Save this store’s items as a template so you can add them to any store again later, like for “Christmas Dinner”."
-          : "Save all the items on this list (from every store) as one template, so you can add them to any store again later, like for “Christmas Dinner”."}
+          ? t.saveTemplateHintStore
+          : t.saveTemplateHintAll}
       </p>
       <form onSubmit={save}>
         <label className="field-label" htmlFor="template-name">
-          Template name
+          {t.templateName}
         </label>
         <input
           id="template-name"
           className="input input-block"
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder="e.g. Christmas Dinner"
+          placeholder={t.templateNamePlaceholder}
           autoComplete="off"
           maxLength={80}
           autoFocus
         />
         <label className="check-option">
           <input type="checkbox" checked={includeChecked} onChange={(e) => setIncludeChecked(e.target.checked)} />
-          <span>Include crossed-off items too</span>
+          <span>{t.includeCrossed}</span>
         </label>
+        <label className="field-label" htmlFor="template-notes">
+          {t.prepNotesOptional}
+        </label>
+        <textarea
+          id="template-notes"
+          className="input input-block notes-textarea"
+          value={notes}
+          onChange={(e) => setNotes(e.target.value)}
+          placeholder={t.prepNotesPlaceholder}
+          rows={5}
+          maxLength={10000}
+        />
         <p className="hint">
-          {name.trim() ? "“" + name.trim() + "” · " : "This template will have "}
-          {itemsLabel(items.length)}
+          {name.trim() ? "“" + name.trim() + "” · " : t.willHave}
+          {itemsLabel(items.length, t)}
           {name.trim() ? "" : "."}
         </p>
         {items.length > 0 && (
@@ -188,10 +284,10 @@ export function SaveTemplateModal({
         {error && <p className="error">{error}</p>}
         <div className="modal-actions">
           <button type="submit" className="btn btn-primary" disabled={!name.trim() || busy || items.length === 0}>
-            {busy ? "Saving…" : "Save Template"}
+            {busy ? t.saving : t.saveTemplateBtn}
           </button>
           <button type="button" className="btn btn-secondary" onClick={onClose}>
-            Cancel
+            {t.cancel}
           </button>
         </div>
       </form>
@@ -235,6 +331,7 @@ export function RenameTemplateModal({
   const [value, setValue] = useState(currentName);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const t = useT();
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
@@ -257,10 +354,10 @@ export function RenameTemplateModal({
   }
 
   return (
-    <SimpleModal title="Rename Template" onClose={onClose}>
+    <SimpleModal title={t.renameTemplate} onClose={onClose}>
       <form onSubmit={save}>
         <label className="field-label" htmlFor="rename-template-name">
-          Template name
+          {t.templateName}
         </label>
         <input
           id="rename-template-name"
@@ -274,10 +371,10 @@ export function RenameTemplateModal({
         {error && <p className="error">{error}</p>}
         <div className="modal-actions">
           <button type="submit" className="btn btn-primary" disabled={!value.trim() || busy}>
-            {busy ? "Saving…" : "Save"}
+            {busy ? t.saving : t.save}
           </button>
           <button type="button" className="btn btn-secondary" onClick={onClose} disabled={busy}>
-            Cancel
+            {t.cancel}
           </button>
         </div>
       </form>
@@ -291,51 +388,52 @@ export function TemplatesScreen({ header }: { header: React.ReactNode }) {
   const [list, setList] = useState<SavedTemplate[]>(loadTemplates);
   const [editing, setEditing] = useState(false);
   const [renaming, setRenaming] = useState<SavedTemplate | null>(null);
+  const t = useT();
   return (
     <>
       {header}
       <main className="page">
         <a className="btn btn-back" href="#/">
-          ← Back to Home
+          {t.backToHome}
         </a>
         <div className="title-row">
-          <h1>Templates</h1>
+          <h1>{t.templates}</h1>
           {list.length > 0 && (
             <button type="button" className="btn btn-quiet" onClick={() => setEditing((v) => !v)} aria-pressed={editing}>
-              {editing ? "Done Editing" : "Edit Templates"}
+              {editing ? t.doneEditing : t.editTemplates}
             </button>
           )}
         </div>
-        <p className="hint">Tap a template to see its items and add them to a store.</p>
+        <p className="hint">{t.tapTemplateHint}</p>
         {list.length === 0 ? (
           <p className="empty">
-            No templates yet. Open a list and tap “Save as Template” to save one. Templates people share with you also appear here after you open them.
+            {t.noTemplatesYet}
           </p>
         ) : (
           <ul className="card-list">
-            {list.map((t) => (
-              <li key={t.token} className="list-card-row">
-                <a className="pick-card template-card" href={"#/t/" + t.token}>
-                  <span className="pick-title">{templateDisplayName(t)}</span>
-                  <span className="pick-sub">{itemsLabel(Number(t.items) || 0)}</span>
+            {list.map((tp) => (
+              <li key={tp.token} className="list-card-row">
+                <a className="pick-card template-card" href={"#/t/" + tp.token}>
+                  <span className="pick-title">{templateDisplayName(tp)}</span>
+                  <span className="pick-sub">{itemsLabel(Number(tp.items) || 0, t)}</span>
                   <span className="hub-arrow" aria-hidden="true">
                     ›
                   </span>
                 </a>
                 {editing && (
                   <div className="row-actions">
-                    <button type="button" className="btn btn-secondary" onClick={() => setRenaming(t)}>
-                      Rename
+                    <button type="button" className="btn btn-secondary" onClick={() => setRenaming(tp)}>
+                      {t.rename}
                     </button>
                     <button
                       type="button"
                       className="btn btn-secondary"
                       onClick={() => {
-                        forgetTemplate(t.token);
+                        forgetTemplate(tp.token);
                         setList(loadTemplates());
                       }}
                     >
-                      Remove from this phone
+                      {t.removeFromPhone}
                     </button>
                   </div>
                 )}
@@ -380,6 +478,12 @@ export function TemplateView({ token, header }: { token: string; header: React.R
   const [mode, setMode] = useState<Mode>("view");
   const [storeName, setStoreName] = useState("");
   const [renaming, setRenaming] = useState(false);
+  const t = useT();
+  const [notes, setNotes] = useState("");
+  const [notesSupported, setNotesSupported] = useState(false);
+  const [notesLocalOnly, setNotesLocalOnly] = useState(false);
+  const [editingNotes, setEditingNotes] = useState(false);
+  const tr = useTranslator(tpl?.items ?? [], notes);
 
   useEffect(() => {
     let alive = true;
@@ -394,6 +498,13 @@ export function TemplateView({ token, header }: { token: string; header: React.R
         // keep showing the local name until the server has it.
         const local = templateCustomName(t.share_token);
         setTpl({ ...t, items, name: local ?? t.name });
+        const rn = resolveNotes(t.share_token, t);
+        setNotes(rn.notes);
+        setNotesSupported(rn.serverSupports);
+        setNotesLocalOnly(!rn.serverSupports && Boolean(rn.notes));
+        void syncPendingNotes(t.share_token, rn.serverSupports).then(() => {
+          if (alive && rn.serverSupports) setNotesLocalOnly(false);
+        });
       })
       .catch((e) => alive && setError(friendlyError(e)))
       .finally(() => alive && setLoading(false));
@@ -502,21 +613,21 @@ export function TemplateView({ token, header }: { token: string; header: React.R
               type="button"
               className={"btn btn-chip" + (storeName === n ? " btn-chip-selected" : "")}
               aria-pressed={storeName === n}
-              onClick={() => setStoreName(n)}
+              onClick={() => setStoreName(starterLabel(n, t))}
             >
-              {n}
+              {starterLabel(n, t)}
             </button>
           ))}
         </div>
         <label className="field-label" htmlFor="template-store-name">
-          Or type a store name
+          {t.orTypeStoreName}
         </label>
         <input
           id="template-store-name"
           className="input input-block"
           value={storeName}
           onChange={(e) => setStoreName(e.target.value)}
-          placeholder="Store name"
+          placeholder={t.storeName}
           autoComplete="off"
           enterKeyHint="done"
           maxLength={60}
@@ -535,7 +646,7 @@ export function TemplateView({ token, header }: { token: string; header: React.R
             }}
             disabled={busy}
           >
-            ← Back
+            {t.backArrow}
           </button>
         </div>
       </form>
@@ -547,26 +658,26 @@ export function TemplateView({ token, header }: { token: string; header: React.R
       {header}
       <main className="page">
         <a className="btn btn-back" href="#/templates">
-          ← Templates
+          {t.backTemplates}
         </a>
-        {loading && <p className="lead">Loading template…</p>}
+        {loading && <p className="lead">{t.loadingTemplate}</p>}
         {!loading && !tpl && (
           <section className="card">
-            <h1>Template not available</h1>
-            <p className="error">{error || "This template could not be loaded."}</p>
+            <h1>{t.templateNotAvailable}</h1>
+            <p className="error">{error || t.templateCouldNotLoad}</p>
           </section>
         )}
         {tpl && (
           <>
             <section className="store-title-row">
               <h1 className="store-heading">📄 {tpl.name}</h1>
-              <span className="count">{itemsLabel(tpl.items.length)}</span>
+              <span className="count">{itemsLabel(tpl.items.length, t)}</span>
             </section>
             <div className="template-meta-row">
-              <p className="hint">Template (not tied to any store)</p>
+              <p className="hint">{t.templateNotTied}</p>
               {mode === "view" && (
                 <button type="button" className="btn btn-quiet btn-rename" onClick={() => setRenaming(true)}>
-                  Rename
+                  {t.rename}
                 </button>
               )}
             </div>
@@ -574,23 +685,23 @@ export function TemplateView({ token, header }: { token: string; header: React.R
             {mode === "view" && (
               <div className="stack-actions">
                 <button type="button" className="btn btn-primary btn-big" onClick={onAddToStore} disabled={!listChecked || busy}>
-                  {listChecked ? "＋ Add to a Store" : "Loading…"}
+                  {listChecked ? t.addToAStore : t.loading}
                 </button>
                 <button type="button" className="btn btn-share btn-big" onClick={() => void shareTemplateLink(tpl, setMsg)}>
-                  ↗ Share Template
+                  {t.shareTemplate}
                 </button>
               </div>
             )}
 
             {mode === "pick" && (
-              <section className="card" aria-label="Choose a store">
-                <h2 className="section-title">Which store should get these items?</h2>
+              <section className="card" aria-label={t.chooseStoreAria}>
+                <h2 className="section-title">{t.whichStore}</h2>
                 <ul className="card-list">
                   {stores.map((s) => (
                     <li key={s.id}>
                       <button type="button" className="pick-card store-card pick-button" onClick={() => void addToStore(s)} disabled={busy}>
                         <span className="pick-title">🏬 {s.name}</span>
-                        <span className="pick-sub">Add {itemsLabel(tpl.items.length)} here</span>
+                        <span className="pick-sub">{t.addItemsHere(tpl.items.length)}</span>
                         <span className="hub-arrow" aria-hidden="true">
                           ›
                         </span>
@@ -608,30 +719,30 @@ export function TemplateView({ token, header }: { token: string; header: React.R
                     }}
                     disabled={busy}
                   >
-                    ＋ New Store
+                    {t.newStoreChip}
                   </button>
                 )}
                 <button type="button" className="btn btn-secondary btn-block" onClick={() => setMode("view")} disabled={busy}>
-                  ← Back
+                  {t.backArrow}
                 </button>
-                {busy && <p className="hint">Adding…</p>}
+                {busy && <p className="hint">{t.adding}</p>}
                 {error && <p className="error">{error}</p>}
               </section>
             )}
 
             {mode === "newstore" && (
-              <section className="card" aria-label="New store">
-                <h2 className="section-title">New Store</h2>
-                <p className="hint">Pick or type the store that should get these {itemsLabel(tpl.items.length)}.</p>
-                {storeNameForm(addToNewStore, "Create Store & Add Items", "Adding…")}
+              <section className="card" aria-label={t.newStoreAria}>
+                <h2 className="section-title">{t.newStore}</h2>
+                <p className="hint">{t.pickOrTypeStore(tpl.items.length)}</p>
+                {storeNameForm(addToNewStore, t.createStoreAddItems, t.adding)}
               </section>
             )}
 
             {mode === "newlist" && (
-              <section className="card" aria-label="Start a new list">
-                <h2 className="section-title">Start a New List with This Template</h2>
-                <p className="hint">Which store are you shopping at? Pick one or type a name, and the items will be added there.</p>
-                {storeNameForm(startNewList, "Start a New List with This Template", "Creating…")}
+              <section className="card" aria-label={t.startNewListAria}>
+                <h2 className="section-title">{t.startNewList}</h2>
+                <p className="hint">{t.whichStoreShopping}</p>
+                {storeNameForm(startNewList, t.startNewList, t.creating)}
               </section>
             )}
 
@@ -642,21 +753,53 @@ export function TemplateView({ token, header }: { token: string; header: React.R
             )}
             {mode === "view" && error && <p className="error">{error}</p>}
 
+            {mode === "view" && <TranslateButton tr={tr} disabled={tpl.items.length === 0 && !notes.trim()} />}
+
             <section className="card template-store">
-              <h2 className="section-title">Items ({tpl.items.length})</h2>
+              <h2 className="section-title">{t.itemsCount(tpl.items.length)}</h2>
               {tpl.items.length === 0 ? (
-                <p className="empty">No items</p>
+                <p className="empty">{t.noItems}</p>
               ) : (
                 <ul className="template-items">
                   {tpl.items.map((it, j) => (
-                    <li key={it + j}>{it}</li>
+                    <li key={it + j}>{tr.show(it)}</li>
                   ))}
                 </ul>
               )}
             </section>
+
+            {mode === "view" &&
+              (notes.trim() ? (
+                <section className="card notes-card" aria-label={t.prepNotes}>
+                  <div className="title-row">
+                    <h2 className="section-title">{t.prepNotes}</h2>
+                    <button type="button" className="btn btn-quiet btn-rename" onClick={() => setEditingNotes(true)}>
+                      {t.editNotes}
+                    </button>
+                  </div>
+                  <p className="notes-text">{tr.notes(notes)}</p>
+                  {notesLocalOnly && !notesSupported && <p className="hint">{t.notesLocalOnly}</p>}
+                </section>
+              ) : (
+                <button type="button" className="btn btn-secondary btn-big notes-add-btn" onClick={() => setEditingNotes(true)}>
+                  {t.addPrepNotes}
+                </button>
+              ))}
           </>
         )}
       </main>
+      {tpl && editingNotes && (
+        <NotesModal
+          token={tpl.share_token}
+          initial={notes}
+          onClose={() => setEditingNotes(false)}
+          onSaved={(n, synced) => {
+            setNotes(n);
+            setNotesLocalOnly(!synced);
+            if (synced) setNotesSupported(true);
+          }}
+        />
+      )}
       {tpl && renaming && (
         <RenameTemplateModal
           token={tpl.share_token}
@@ -676,6 +819,7 @@ export function ShareAppModal({ onClose }: { onClose: () => void }) {
   const [svg, setSvg] = useState("");
   const [msg, setMsg] = useState("");
   const url = appBaseUrl();
+  const t = useT();
   useEffect(() => {
     // Generated on the phone itself; no network request.
     QRCode.toString(url, { type: "svg", errorCorrectionLevel: "M", margin: 2, color: { dark: "#000000", light: "#ffffff" } })
@@ -684,25 +828,25 @@ export function ShareAppModal({ onClose }: { onClose: () => void }) {
   }, [url]);
 
   async function share() {
-    const r = await shareLink("Shopping List", "Shopping List app", url);
-    if (r === "copied") setMsg("App link copied! You can paste it into a message.");
-    else if (r === "failed") setMsg("Could not copy automatically. Link: " + url);
+    const r = await shareLink(t.appName, t.shareAppText, url);
+    if (r === "copied") setMsg(t.appLinkCopied);
+    else if (r === "failed") setMsg(t.couldNotCopy + url);
     else setMsg("");
   }
 
   return (
-    <SimpleModal title="Share the Shopping List App" onClose={onClose}>
-      <p className="hint">Point the other phone’s camera at this code, then tap the link that appears.</p>
-      <div className="qr-box" data-qr-url={url} role="img" aria-label={"QR code for " + url}>
-        {svg ? <div className="qr-svg" dangerouslySetInnerHTML={{ __html: svg }} /> : <p className="hint">Making QR code…</p>}
+    <SimpleModal title={t.shareAppTitle} onClose={onClose}>
+      <p className="hint">{t.shareAppHint}</p>
+      <div className="qr-box" data-qr-url={url} role="img" aria-label={t.qrFor(url)}>
+        {svg ? <div className="qr-svg" dangerouslySetInnerHTML={{ __html: svg }} /> : <p className="hint">{t.makingQr}</p>}
       </div>
       <p className="qr-url">{url}</p>
       <div className="stack-actions">
         <button type="button" className="btn btn-share btn-big" onClick={() => void share()}>
-          ↗ Share App Link
+          {t.shareAppLink}
         </button>
         <button type="button" className="btn btn-secondary" onClick={onClose}>
-          Close
+          {t.close}
         </button>
       </div>
       {msg && (
@@ -710,6 +854,69 @@ export function ShareAppModal({ onClose }: { onClose: () => void }) {
           {msg}
         </p>
       )}
+    </SimpleModal>
+  );
+}
+
+/* ---------------- Preparation / Notes modal ---------------- */
+
+function NotesModal({
+  token,
+  initial,
+  onClose,
+  onSaved,
+}: {
+  token: string;
+  initial: string;
+  onClose: () => void;
+  onSaved: (notes: string, synced: boolean) => void;
+}) {
+  const t = useT();
+  const [value, setValue] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const r = await saveTemplateNotes(token, value);
+      onSaved(r.notes, r.synced);
+      onClose();
+    } catch (err) {
+      setError(friendlyError(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <SimpleModal title={t.prepNotes} onClose={onClose}>
+      <form onSubmit={save}>
+        <label className="sr-only" htmlFor="edit-template-notes">
+          {t.prepNotes}
+        </label>
+        <textarea
+          id="edit-template-notes"
+          className="input input-block notes-textarea notes-textarea-large"
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          placeholder={t.prepNotesPlaceholder}
+          rows={10}
+          maxLength={10000}
+          autoFocus
+        />
+        {error && <p className="error">{error}</p>}
+        <div className="modal-actions">
+          <button type="submit" className="btn btn-primary" disabled={busy}>
+            {busy ? t.saving : t.save}
+          </button>
+          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={busy}>
+            {t.cancel}
+          </button>
+        </div>
+      </form>
     </SimpleModal>
   );
 }

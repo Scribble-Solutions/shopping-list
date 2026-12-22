@@ -1,4 +1,5 @@
 import { supabase } from "./supabase";
+import { t } from "./i18n";
 
 export interface Store {
   id: string;
@@ -34,6 +35,8 @@ export interface Template {
   name: string;
   /** Store-independent flat list of item names. */
   items: string[];
+  /** Preparation / notes (present once migration_template_notes.sql is installed). */
+  notes?: string;
   created_at: string;
 }
 
@@ -61,8 +64,12 @@ export const api = {
     rpc<Snapshot>("sl_move_item", { p_token: token, p_item_id: itemId, p_to_store_id: toStoreId }),
   clearChecked: (token: string, storeId: string) =>
     rpc<Snapshot>("sl_clear_checked", { p_token: token, p_store_id: storeId }),
-  createTemplate: (name: string, items: string[]) =>
-    rpc<Template>("sl_create_template", { p_name: name, p_items: items }),
+  createTemplate: (name: string, items: string[], notes = "") =>
+    notes
+      ? rpc<Template>("sl_create_template", { p_name: name, p_items: items, p_notes: notes })
+      : rpc<Template>("sl_create_template", { p_name: name, p_items: items }),
+  updateTemplateNotes: (token: string, notes: string) =>
+    rpc<Template>("sl_update_template_notes", { p_token: token, p_notes: notes }),
   getTemplate: (token: string) => rpc<Template>("sl_get_template", { p_token: token }),
   renameTemplate: (token: string, name: string) => rpc<Template>("sl_rename_template", { p_token: token, p_name: name }),
   applyTemplateToStore: (token: string, storeId: string | null, templateToken: string) =>
@@ -76,14 +83,16 @@ export function isMissingFunctionError(e: unknown): boolean {
 }
 
 export function friendlyError(e: unknown): string {
+  const s = t();
   const msg = e instanceof Error ? e.message : String(e);
-  if (msg.includes("LIST_NOT_FOUND")) return "This list link was not found. It may have been deleted.";
-  if (msg.includes("TEMPLATE_NOT_FOUND")) return "This template link was not found.";
-  if (msg.includes("NAME_REQUIRED")) return "Please type a name.";
-  if (msg.includes("TEMPLATE_EMPTY")) return "There is nothing to save in this template yet.";
-  if (msg.includes("NOT_CONFIGURED")) return "The list service is not set up yet.";
-  if (msg.includes("STORE_NOT_FOUND")) return "That store was not found. It may have been deleted.";
-  if (msg.includes("NOT_ALLOWED")) return "This link does not allow that change.";
-  if (/fetch|network|Failed to fetch/i.test(msg)) return "No connection. Please check your internet and try again.";
-  return "Something went wrong. Please try again.";
+  if (msg.includes("LIST_NOT_FOUND")) return s.errListNotFound;
+  if (msg.includes("TEMPLATE_NOT_FOUND")) return s.errTemplateNotFound;
+  if (msg.includes("NAME_REQUIRED")) return s.errNameRequired;
+  if (msg.includes("TEMPLATE_EMPTY")) return s.errTemplateEmpty;
+  if (msg.includes("NOT_CONFIGURED")) return s.errNotConfigured;
+  if (msg.includes("STORE_NOT_FOUND")) return s.errStoreNotFound;
+  if (msg.includes("NOT_ALLOWED")) return s.errNotAllowed;
+  if (msg.includes("NOTES_TOO_LONG")) return s.errNotesTooLong;
+  if (/fetch|network|Failed to fetch/i.test(msg)) return s.errNetwork;
+  return s.errGeneric;
 }

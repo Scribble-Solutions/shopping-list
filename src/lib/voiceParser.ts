@@ -1,5 +1,6 @@
 // Turns spoken (or typed) text into separate shopping items.
-// Primary spoken line break: the word "next" (case-insensitive).
+// Primary spoken line break: the word "next" (case-insensitive), plus the
+// French words "suivant", "suivante", "prochain" and the Spanish word "siguiente".
 // Commas, semicolons, new lines, "and", "plus", "also", "et", "&" also split.
 // Pure functions, no UI or network code, so an AI-based parser (e.g. via an AI
 // Gateway) could be swapped in later behind the same signatures.
@@ -20,10 +21,11 @@ const LEADING_FILLERS = [
 
 const TRAILING_FILLERS = [/\s+(please|thanks|thank you)$/i];
 
-const SECONDARY_SEPARATORS = /\s*(?:,|;|\n|\band\b|\bplus\b|\balso\b|\bet\b|&)\s*/i;
+const SECONDARY_SEPARATORS = /\s*(?:,|;|\n|\band\b|\bplus\b|\balso\b|\bet\b|\by\b|\baussi\b|&)\s*/i;
 
-// "next", optionally wrapped in punctuation: "next", "Next.", ", next,"
-const NEXT_WORD = /(?:^|[\s,.;:!?])next(?=$|[\s,.;:!?])/gi;
+// "next" (and FR suivant/suivante/prochain, ES siguiente), optionally wrapped in
+// punctuation: "next", "Next.", ", suivant,"
+const NEXT_WORD = /(?:^|[\s,.;:!?])(?:next|suivants?|suivantes?|prochaine?s?|siguientes?)(?=$|[\s,.;:!?])/gi;
 
 function stripEdges(s: string): string {
   return s.replace(/^[\s,.;:!?]+/, "").replace(/[\s,.;:!?]+$/, "");
@@ -46,7 +48,7 @@ export function cleanItem(raw: string): string {
       }
     }
   }
-  if (!s || /^(and|et|plus|also|next)$/i.test(s)) return "";
+  if (!s || /^(and|et|y|plus|also|aussi|next|suivants?|suivantes?|prochaine?s?|siguientes?)$/i.test(s)) return "";
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 

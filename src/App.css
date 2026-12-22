@@ -280,3 +280,22 @@ h2 { font-size: 1.2rem; margin: 0 0 10px; }
 .template-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .template-meta-row .hint { margin: 0; }
 .btn-rename { padding: 6px 14px; font-size: 0.95rem; flex: none; }
+
+/* Language button: compact, beside Text Size */
+.header-row { gap: 8px; }
+.btn-lang { min-height: 48px; min-width: 48px; background: #fff; border-color: #6b7280; padding: 6px 10px; font-weight: 800; font-size: 0.9rem; flex: none; }
+.btn-textsize { flex: none; }
+
+/* Translate items (display only) */
+.translate-row { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.btn-translate { background: #fff; border-color: #1d4ed8; color: #1e3a8a; }
+.btn-translate.is-on { background: #eff6ff; }
+.translate-note { margin: 0; }
+
+/* Preparation / Notes on templates */
+textarea.input { font: inherit; resize: vertical; line-height: 1.45; }
+.notes-textarea { min-height: 130px; }
+.notes-textarea-large { min-height: 260px; }
+.notes-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 1.05rem; margin: 8px 0 0; }
+.notes-card .section-title { margin: 0; }
+.notes-add-btn { width: 100%; }

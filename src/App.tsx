@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import "./App.css";
-import { LiveButton, MessageToast, WhoIsHere, displayName } from "./Presence";
+import { LiveButton, MessageToast, WhoIsHere } from "./Presence";
 import type { ChatMessage, Person } from "./Presence";
 import { getPersonId, loadProfile, saveProfile } from "./lib/profile";
 import type { Profile } from "./lib/profile";
@@ -26,9 +26,11 @@ import {
   saveActive,
   saveTextSize,
   saveVoiceDraft,
-  textSizeLabel,
 } from "./lib/storage";
 import type { ActiveList, RecentList, TextSize } from "./lib/storage";
+import { LANG_NAMES, getLang, nextLang, setLang, speechLangFor, useLang, useT, t as tr_ } from "./lib/i18n";
+import type { Strings } from "./lib/i18n";
+import { TranslateButton, useTranslator } from "./Translate";
 
 /* ---------------- Routing ----------------
    #/                          Home hub (My Lists + Stores cards)
@@ -90,26 +92,74 @@ function listHash(a: ActiveList): string {
 
 const STARTER_STORES = ["Costco", "Maxi", "IGA", "Pharmacy"];
 
-function itemsLeftLabel(n: number): string {
-  return n === 0 ? "Nothing left to buy" : n === 1 ? "1 item left" : n + " items left";
+/** Starter store chip label in the active language (Pharmacy -> Pharmacie / Farmacia). */
+function starterLabel(n: string, t: Strings): string {
+  return n === "Pharmacy" ? t.pharmacy : n;
+}
+
+function itemsLeftLabel(n: number, t: Strings): string {
+  return t.itemsLeft(n);
+}
+
+/**
+ * Show an auto-generated list label ("Shopping List", "List: Costco, Maxi", "IGA list")
+ * in the active language. Names the user typed or renamed stay exactly as typed.
+ */
+export function displayListLabel(r: RecentList, t: Strings): string {
+  if ((r as RecentList & { custom?: boolean }).custom) return r.label;
+  const l = r.label;
+  if (l === "Shopping List") return t.defaultListName;
+  if (r.kind === "board" && l.startsWith("List: ")) return t.listPrefix + l.slice(6);
+  if (r.kind === "store") {
+    if (l === "Store list") return t.storeList;
+    if (l.endsWith(" list")) return t.storeListSuffix(l.slice(0, -5));
+  }
+  return l;
+}
+
+/* ---------------- Language button ---------------- */
+
+function LanguageButton() {
+  const lang = useLang();
+  const t = useT();
+  const next = nextLang(lang);
+  const label = t.langAria(LANG_NAMES[lang], LANG_NAMES[next]);
+  return (
+    <button
+      type="button"
+      className="btn btn-lang"
+      onClick={() => setLang(next)}
+      aria-label={label}
+      title={label}
+      lang={lang}
+    >
+      <span aria-hidden="true">🌐</span>
+      <span>{lang.toUpperCase()}</span>
+    </button>
+  );
 }
 
 /* ---------------- Header ---------------- */
 
+function sizeLabel(v: TextSize, t: Strings): string {
+  return v === "normal" ? t.sizeNormal : v === "large" ? t.sizeLarge : t.sizeXl;
+}
+
 function TextSizeButton({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => void }) {
+  const t = useT();
   const next = nextTextSize(size);
   return (
     <button
       type="button"
       className="btn btn-textsize"
       onClick={() => setSize(next)}
-      aria-label={"Text size: " + textSizeLabel(size) + ". Tap to change to " + textSizeLabel(next) + "."}
+      aria-label={t.textSizeAria(sizeLabel(size, t), sizeLabel(next, t))}
     >
       <span aria-hidden="true" className="textsize-icon">
         A
       </span>
-      <span>
-        Text Size: <strong>{textSizeLabel(size)}</strong>
+      <span className="textsize-label">
+        {t.textSize}: <strong>{sizeLabel(size, t)}</strong>
       </span>
     </button>
   );
@@ -126,20 +176,22 @@ function Header({
   status?: "live" | "connecting" | "offline";
   statusNode?: ReactNode;
 }) {
+  const t = useT();
   return (
     <header className="header">
       <div className="header-row">
-        <a className="brand" href="#/" aria-label="Shopping List home">
-          🛒 Shopping List
+        <a className="brand" href="#/" aria-label={t.homeAria}>
+          🛒 {t.appName}
         </a>
         {statusNode}
         {!statusNode && status && (
           <span className={"status status-" + status} aria-live="polite">
             <span className="status-dot" aria-hidden="true" />
-            {status === "live" ? "Live" : status === "connecting" ? "Connecting…" : "Offline"}
+            {status === "live" ? t.live : status === "connecting" ? t.connecting : t.offline}
           </span>
         )}
         <TextSizeButton size={size} setSize={setSize} />
+        <LanguageButton />
       </div>
     </header>
   );
@@ -180,6 +232,7 @@ function Modal({ title, children, onClose }: { title: string; children: ReactNod
 /* ---------------- Home hub ---------------- */
 
 function Home({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => void }) {
+  const t = useT();
   const [recent] = useState<RecentList[]>(loadRecent);
   const [active] = useState<ActiveList | null>(loadActive);
   const [busy, setBusy] = useState(false);
@@ -211,13 +264,11 @@ function Home({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => voi
       <Header size={size} setSize={setSize} />
       <main className="page">
         <button type="button" className="hub-card" onClick={() => go("#/lists")}>
-          <span className="hub-title">📋 My Lists</span>
+          <span className="hub-title">📋 {t.myLists}</span>
           <span className="hub-sub">
             {recent.length === 0
-              ? "Start your first list"
-              : recent.length === 1
-                ? "1 saved list"
-                : recent.length + " saved lists"}
+              ? t.startFirstList
+              : t.savedLists(recent.length)}
           </span>
           <span className="hub-arrow" aria-hidden="true">
             ›
@@ -226,41 +277,41 @@ function Home({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => voi
 
         {active ? (
           <button type="button" className="hub-card hub-card-stores" onClick={() => go(listHash(active))}>
-            <span className="hub-title">🏬 Stores</span>
-            <span className="hub-sub">{activeLabel ? "Open: " + activeLabel : "Open your current list"}</span>
+            <span className="hub-title">🏬 {t.stores}</span>
+            <span className="hub-sub">{activeEntry && activeLabel ? t.openLabel(displayListLabel(activeEntry, t)) : t.openCurrentList}</span>
             <span className="hub-arrow" aria-hidden="true">
               ›
             </span>
           </button>
         ) : (
           <section className="hub-card hub-card-stores hub-static">
-            <span className="hub-title">🏬 Stores</span>
+            <span className="hub-title">🏬 {t.stores}</span>
             <span className="hub-sub">
-              {recent.length === 0 ? "Create a list to add stores." : "Pick a list in My Lists to see its stores."}
+              {recent.length === 0 ? t.createListToAddStores : t.pickListForStores}
             </span>
             {recent.length === 0 ? (
               <button type="button" className="btn btn-primary btn-big" onClick={create} disabled={busy || !isConfigured}>
-                {busy ? "Creating…" : "＋ Create New List"}
+                {busy ? t.creating : t.createNewList}
               </button>
             ) : (
               <button type="button" className="btn btn-primary btn-big" onClick={() => go("#/lists")}>
-                Choose a List
+                {t.chooseList}
               </button>
             )}
           </section>
         )}
         <button type="button" className="hub-card hub-card-templates" onClick={() => go("#/templates")}>
-          <span className="hub-title">📄 Templates</span>
-          <span className="hub-sub">Reuse saved lists like “Christmas Dinner”</span>
+          <span className="hub-title">📄 {t.templates}</span>
+          <span className="hub-sub">{t.templatesSub}</span>
           <span className="hub-arrow" aria-hidden="true">
             ›
           </span>
         </button>
 
         <button type="button" className="btn btn-secondary btn-big share-app-btn" onClick={() => setQrOpen(true)}>
-          ▦ Share App (QR Code)
+          {t.shareAppQr}
         </button>
-        {!isConfigured && <p className="error">The list service is not set up yet.</p>}
+        {!isConfigured && <p className="error">{t.notConfigured}</p>}
         {error && <p className="error">{error}</p>}
       </main>
       {qrOpen && <ShareAppModal onClose={() => setQrOpen(false)} />}
@@ -271,6 +322,7 @@ function Home({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => voi
 /* ---------------- My Lists ---------------- */
 
 function MyLists({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => void }) {
+  const t = useT();
   const [recent, setRecent] = useState<RecentList[]>(loadRecent);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -301,24 +353,24 @@ function MyLists({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => 
       <Header size={size} setSize={setSize} />
       <main className="page">
         <a className="btn btn-back" href="#/">
-          ← Back to Home
+          {t.backToHome}
         </a>
         <div className="title-row">
-          <h1>My Lists</h1>
+          <h1>{t.myLists}</h1>
           {recent.length > 0 && (
             <button type="button" className="btn btn-quiet" onClick={() => setEditing((v) => !v)} aria-pressed={editing}>
-              {editing ? "Done Editing" : "Edit Lists"}
+              {editing ? t.doneEditing : t.editLists}
             </button>
           )}
         </div>
 
         <button type="button" className="btn btn-primary btn-big btn-block-top" onClick={create} disabled={busy || !isConfigured}>
-          {busy ? "Creating…" : "＋ Create New List"}
+          {busy ? t.creating : t.createNewList}
         </button>
         {error && <p className="error">{error}</p>}
 
         {recent.length === 0 ? (
-          <p className="empty">No lists yet. Tap “Create New List” to start one.</p>
+          <p className="empty">{t.noListsYet}</p>
         ) : (
           <ul className="card-list">
             {recent.map((r) => (
@@ -328,8 +380,8 @@ function MyLists({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => 
                   href={listHash(r)}
                   onClick={() => saveActive({ token: r.token, kind: r.kind })}
                 >
-                  <span className="pick-title">{r.label}</span>
-                  <span className="pick-sub">{r.kind === "board" ? "All stores" : "One store"}</span>
+                  <span className="pick-title">{displayListLabel(r, t)}</span>
+                  <span className="pick-sub">{r.kind === "board" ? t.allStores : t.oneStore}</span>
                   <span className="hub-arrow" aria-hidden="true">
                     ›
                   </span>
@@ -344,10 +396,10 @@ function MyLists({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => 
                         setRenameValue(r.label);
                       }}
                     >
-                      Rename
+                      {t.rename}
                     </button>
                     <button type="button" className="btn btn-danger-outline" onClick={() => setRemoving(r)}>
-                      Remove
+                      {t.remove}
                     </button>
                   </div>
                 )}
@@ -358,8 +410,8 @@ function MyLists({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => 
       </main>
 
       {renaming && (
-        <Modal title="Rename list" onClose={() => setRenaming(null)}>
-          <p className="hint">This only changes the name on this phone.</p>
+        <Modal title={t.renameList} onClose={() => setRenaming(null)}>
+          <p className="hint">{t.renameListHint}</p>
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -372,15 +424,15 @@ function MyLists({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => 
               className="input input-block"
               value={renameValue}
               onChange={(e) => setRenameValue(e.target.value)}
-              aria-label="List name"
+              aria-label={t.listName}
               autoFocus
             />
             <div className="modal-actions">
               <button type="submit" className="btn btn-primary">
-                Save Name
+                {t.saveName}
               </button>
               <button type="button" className="btn btn-secondary" onClick={() => setRenaming(null)}>
-                Cancel
+                {t.cancel}
               </button>
             </div>
           </form>
@@ -388,8 +440,8 @@ function MyLists({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => 
       )}
 
       {removing && (
-        <Modal title="Remove from My Lists?" onClose={() => setRemoving(null)}>
-          <p>This only removes “{removing.label}” from this phone. The list itself is not deleted, and its share link still works.</p>
+        <Modal title={t.removeFromMyLists} onClose={() => setRemoving(null)}>
+          <p>{t.removeFromMyListsBody(displayListLabel(removing, t))}</p>
           <div className="modal-actions">
             <button
               type="button"
@@ -400,10 +452,10 @@ function MyLists({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => 
                 setRemoving(null);
               }}
             >
-              Yes, Remove
+              {t.yesRemove}
             </button>
             <button type="button" className="btn btn-secondary" onClick={() => setRemoving(null)}>
-              Cancel
+              {t.cancel}
             </button>
           </div>
         </Modal>
@@ -425,6 +477,8 @@ function VoicePanel({
   onAdd: (names: string[]) => Promise<void>;
   onClose: () => void;
 }) {
+  const t = useT();
+
   const supported = getSpeechRecognition() !== null;
   const [listening, setListening] = useState(false);
   const [lines, setLines] = useState<string[]>(() => loadVoiceDraft(storeId));
@@ -516,7 +570,7 @@ function VoicePanel({
     const Ctor = getSpeechRecognition();
     if (!Ctor || !wantListen.current) return;
     const rec = new Ctor();
-    rec.lang = navigator.language || "en-CA";
+    rec.lang = speechLangFor(getLang());
     rec.continuous = true;
     rec.interimResults = true;
     sessionFinal.current = "";
@@ -530,10 +584,10 @@ function VoicePanel({
     rec.onerror = (e) => {
       if (e.error === "not-allowed" || e.error === "service-not-allowed") {
         wantListen.current = false;
-        setMsg("Microphone access was not allowed. Please allow the microphone, or type your items.");
+        setMsg(tr_().micNotAllowed);
       } else if (e.error === "audio-capture") {
         wantListen.current = false;
-        setMsg("No microphone was found. Please type your items.");
+        setMsg(tr_().noMic);
       } else if (e.error !== "no-speech" && e.error !== "aborted") {
         // network / other: let onend decide whether to restart
       }
@@ -553,7 +607,7 @@ function VoicePanel({
         if (restarts.current > 4) {
           wantListen.current = false;
           setListening(false);
-          setMsg("Voice input stopped. Tap Speak Items to continue.");
+          setMsg(tr_().voiceStopped);
           return;
         }
         window.setTimeout(() => startSession(), isIOS() ? 250 : 100);
@@ -659,29 +713,29 @@ function VoicePanel({
   const pendingCount = lines.length + (current.trim() ? 1 : 0);
 
   return (
-    <section className="card voice-panel" aria-label="Speak items">
-      <h2>🎤 Speak Items for {storeName}</h2>
+    <section className="card voice-panel" aria-label={t.speakItems}>
+      <h2>{t.speakItemsFor(storeName)}</h2>
       {supported ? (
-        <p className="voice-instructions">Say an item, then say “next” for a new line. Tap Done when finished.</p>
+        <p className="voice-instructions">{t.voiceInstructions}</p>
       ) : (
         <div className="fallback-dictation">
           <p className="voice-instructions">
-            Tap the microphone on your phone keyboard to speak items—say ‘next’ between items, then tap Add.
+            {t.fallbackInstructions}
           </p>
           <label className="sr-only" htmlFor="fallback-dictate">
-            Speak or type items
+            {t.speakOrType}
           </label>
           <textarea
             id="fallback-dictate"
             className="input input-block fallback-textarea"
             value={fallbackText}
             onChange={(e) => setFallbackText(e.target.value)}
-            placeholder="e.g. milk next eggs next bread"
+            placeholder={t.fallbackPlaceholder}
             autoFocus
             rows={3}
           />
           {fallbackText.trim() && (
-            <ol className="voice-lines" aria-label="Items to add">
+            <ol className="voice-lines" aria-label={t.itemsToAdd}>
               {parseItems(fallbackText).map((l, i) => (
                 <li key={i} className="voice-line">
                   <span className="voice-num">{i + 1}.</span>
@@ -708,10 +762,10 @@ function VoicePanel({
                 }
               }}
             >
-              Add
+              {t.add}
             </button>
             <button type="button" className="btn btn-secondary" onClick={cancel}>
-              Cancel
+              {t.cancel}
             </button>
           </div>
         </div>
@@ -720,12 +774,12 @@ function VoicePanel({
       {supported && (<>
       {listening ? (
         <div className="listening" role="status">
-          <span className="pulse" aria-hidden="true" /> Listening…
+          <span className="pulse" aria-hidden="true" /> {t.listening}
         </div>
       ) : (
         supported && (
           <button type="button" className="btn btn-speak btn-big" onClick={startListening}>
-            🎤 Speak Items
+            {t.speakItemsBtn}
           </button>
         )
       )}
@@ -736,8 +790,8 @@ function VoicePanel({
           <li key={i} className="voice-line">
             <span className="voice-num">{i + 1}.</span>
             <span className="voice-text">{l}</span>
-            <button type="button" className="btn btn-remove-line" aria-label={"Remove line " + (i + 1) + ": " + l} onClick={() => removeLine(i)}>
-              × Remove
+            <button type="button" className="btn btn-remove-line" aria-label={t.removeLineAria(i + 1, l)} onClick={() => removeLine(i)}>
+              {t.removeLine}
             </button>
           </li>
         ))}
@@ -748,25 +802,25 @@ function VoicePanel({
           </li>
         )}
       </ol>
-      {lines.length === 0 && !current && !listening && <p className="empty">No items heard yet.</p>}
+      {lines.length === 0 && !current && !listening && <p className="empty">{t.noItemsHeard}</p>}
 
       {listening && current && (
         <button type="button" className="btn btn-secondary" onClick={commitCurrent}>
-          ↧ Finish This Line
+          {t.finishThisLine}
         </button>
       )}
 
       <div className="voice-actions">
         <button type="button" className="btn btn-primary btn-big" onClick={doneAndAdd} disabled={saving}>
-          {saving ? "Adding…" : "✓ Done & Add" + (pendingCount ? " (" + pendingCount + ")" : "")}
+          {saving ? t.adding : t.doneAdd(pendingCount)}
         </button>
         {listening && (
           <button type="button" className="btn btn-stop" onClick={stopListening}>
-            ■ Stop Listening
+            {t.stopListening}
           </button>
         )}
         <button type="button" className="btn btn-secondary" onClick={cancel}>
-          Cancel
+          {t.cancel}
         </button>
       </div>
       </>
@@ -806,10 +860,12 @@ function StoreScreen({
   const [expandedItemId, setExpandedItemId] = useState<string | null>(null);
   const [savingTemplate, setSavingTemplate] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const t = useT();
 
   const items = snap.items.filter((i) => i.store_id === store.id);
   const open = items.filter((i) => !i.checked);
   const done = items.filter((i) => i.checked);
+  const tr = useTranslator(items.map((i) => i.name));
 
   async function addTyped(e?: FormEvent) {
     e?.preventDefault();
@@ -822,9 +878,9 @@ function StoreScreen({
 
   async function share() {
     if (!store.share_token) return;
-    const r = await shareLink(store.name + " shopping list", store.name + " shopping list", storeLink(store.share_token));
-    if (r === "copied") setBanner("Link copied! You can paste it into a message.");
-    else if (r === "failed") setBanner("Could not copy automatically. Link: " + storeLink(store.share_token));
+    const r = await shareLink(t.storeShareTitle(store.name), t.storeShareTitle(store.name), storeLink(store.share_token));
+    if (r === "copied") setBanner(t.linkCopied);
+    else if (r === "failed") setBanner(t.couldNotCopy + storeLink(store.share_token));
   }
 
   const backHref = isBoard && snap.board_token ? "#/b/" + snap.board_token : "#/";
@@ -838,7 +894,7 @@ function StoreScreen({
             type="button"
             className="check-btn"
             aria-pressed={item.checked}
-            aria-label={(item.checked ? "Uncross " : "Cross off ") + item.name}
+            aria-label={(item.checked ? t.uncross : t.crossOff) + item.name}
             onClick={(e) => {
               e.stopPropagation();
               setExpandedItemId(null);
@@ -853,10 +909,10 @@ function StoreScreen({
             type="button"
             className="item-toggle"
             aria-expanded={expanded}
-            aria-label={item.name + (expanded ? ". Hide Move and Remove" : ". Show Move and Remove")}
+            aria-label={item.name + (expanded ? t.hideMoveRemove : t.showMoveRemove)}
             onClick={() => setExpandedItemId(expanded ? null : item.id)}
           >
-            <span className="item-name">{item.name}</span>
+            <span className="item-name">{tr.show(item.name)}</span>
           </button>
         </div>
         {expanded && (
@@ -871,19 +927,19 @@ function StoreScreen({
                   setMoveItem(item);
                 }}
               >
-                Move
+                {t.move}
               </button>
             )}
             <button
               type="button"
               className="btn btn-secondary"
-              aria-label={"Remove " + item.name}
+              aria-label={t.remove + " " + item.name}
               onClick={() => {
                 setExpandedItemId(null);
                 setConfirmRemove(item);
               }}
             >
-              Remove
+              {t.remove}
             </button>
           </div>
         )}
@@ -894,21 +950,21 @@ function StoreScreen({
   return (
     <>
       <a className="btn btn-back" href={backHref}>
-        {isBoard ? "← Back to Stores" : "← Home"}
+        {isBoard ? t.backToStores : t.home}
       </a>
 
       <section className="store-title-row">
         <h1 className="store-heading">{store.name}</h1>
-        <span className="count">{itemsLeftLabel(open.length)}</span>
+        <span className="count">{itemsLeftLabel(open.length, t)}</span>
       </section>
 
       <div className="store-top-actions">
         <button type="button" className="btn btn-share" onClick={share}>
-          ↗ Share This Store
+          {t.shareThisStore}
         </button>
         {isBoard && (
           <button type="button" className="btn btn-quiet" onClick={() => setOptionsOpen((v) => !v)} aria-expanded={optionsOpen}>
-            {optionsOpen ? "Hide Store Options" : "⚙ Store Options"}
+            {optionsOpen ? t.hideStoreOptions : t.storeOptions}
           </button>
         )}
       </div>
@@ -922,19 +978,21 @@ function StoreScreen({
               setRenaming(true);
             }}
           >
-            Rename Store
+            {t.renameStore}
           </button>
           <button type="button" className="btn btn-danger-outline" onClick={() => setDeleting(true)}>
-            Delete Store
+            {t.deleteStore}
           </button>
         </div>
       )}
+
+      <TranslateButton tr={tr} disabled={items.length === 0} />
 
       {!voiceOpen ? (
         <section className="card add-card">
           <form className="addrow" onSubmit={addTyped}>
             <label className="add-label" htmlFor="add-item">
-              Add an item
+              {t.addAnItem}
             </label>
             <div className="addrow-line">
               <input
@@ -944,17 +1002,17 @@ function StoreScreen({
                 type="text"
                 value={text}
                 onChange={(e) => setText(e.target.value)}
-                placeholder="e.g. Milk"
+                placeholder={t.itemPlaceholder}
                 autoComplete="off"
                 enterKeyHint="done"
               />
               <button type="submit" className="btn btn-primary" disabled={!text.trim()}>
-                Add
+                {t.add}
               </button>
             </div>
           </form>
           <button type="button" className="btn btn-speak btn-big" onClick={() => setVoiceOpen(true)}>
-            🎤 Speak Items
+            {t.speakItemsBtn}
           </button>
         </section>
       ) : (
@@ -969,9 +1027,9 @@ function StoreScreen({
       )}
 
       <section className="card">
-        <h2 className="section-title">To Buy ({open.length})</h2>
+        <h2 className="section-title">{t.toBuy(open.length)}</h2>
         {open.length === 0 ? (
-          <p className="empty">{items.length === 0 ? "Nothing on this list yet. Add an item above." : "All items are crossed off."}</p>
+          <p className="empty">{items.length === 0 ? t.nothingYet : t.allCrossedOff}</p>
         ) : (
           <ul className="items">{open.map(renderItem)}</ul>
         )}
@@ -979,19 +1037,19 @@ function StoreScreen({
 
       {done.length > 0 && (
         <section className="card crossed-card">
-          <h2 className="section-title">Crossed Off ({done.length})</h2>
-          <p className="hint">Tap the circle to put an item back on the list.</p>
+          <h2 className="section-title">{t.crossedOff(done.length)}</h2>
+          <p className="hint">{t.tapCircleBack}</p>
           <ul className="items">{done.map(renderItem)}</ul>
-          <p className="hint cleanup-note">Crossed-off items are removed automatically after 3 days. Save as a template to reuse them anytime.</p>
+          <p className="hint cleanup-note">{t.cleanupNote}</p>
           <button type="button" className="btn btn-secondary clear-btn" onClick={() => setClearing(true)}>
-            Clear Crossed Off ({done.length})
+            {t.clearCrossedOff(done.length)}
           </button>
         </section>
       )}
 
       {items.length > 0 && (
         <button type="button" className="btn btn-secondary btn-big template-btn" onClick={() => setSavingTemplate(true)}>
-          📄 Save as Template
+          {t.saveAsTemplate}
         </button>
       )}
 
@@ -1001,13 +1059,13 @@ function StoreScreen({
 
       {moveItem && (
         <Modal
-          title={"Move “" + moveItem.name + "” to which store?"}
+          title={t.moveToWhichStore(tr.show(moveItem.name))}
           onClose={() => {
             setMoveItem(null);
             setAddingStoreInMove(false);
           }}
         >
-          <p className="hint">Use this when the item was not found at this store.</p>
+          <p className="hint">{t.moveHint}</p>
           {!addingStoreInMove && (
             <div className="modal-list">
               {snap.stores
@@ -1021,7 +1079,7 @@ function StoreScreen({
                       const it = moveItem;
                       setMoveItem(null);
                       void run(() => api.moveItem(token, it.id, s.id)).then((r) => {
-                        if (r) setBanner("Moved “" + it.name + "” to " + s.name + ".");
+                        if (r) setBanner(t.movedTo(it.name, s.name));
                       });
                     }}
                   >
@@ -1036,7 +1094,7 @@ function StoreScreen({
                   setNewStoreName("");
                 }}
               >
-                ＋ New Store
+                {t.newStoreChip}
               </button>
             </div>
           )}
@@ -1053,7 +1111,7 @@ function StoreScreen({
                   if (added?.new_store_id) {
                     const to = added.new_store_id;
                     const r = await run(() => api.moveItem(token, it.id, to));
-                    if (r) setBanner("Moved “" + it.name + "” to " + name + ".");
+                    if (r) setBanner(t.movedTo(it.name, name));
                   }
                 });
               }}
@@ -1062,16 +1120,16 @@ function StoreScreen({
                 className="input input-block"
                 value={newStoreName}
                 onChange={(e) => setNewStoreName(e.target.value)}
-                aria-label="New store name"
-                placeholder="New store name"
+                aria-label={t.newStoreName}
+                placeholder={t.newStoreName}
                 autoFocus
               />
               <div className="modal-actions">
                 <button type="submit" className="btn btn-primary" disabled={!newStoreName.trim()}>
-                  Add Store & Move
+                  {t.addStoreAndMove}
                 </button>
                 <button type="button" className="btn btn-secondary" onClick={() => setAddingStoreInMove(false)}>
-                  Back
+                  {t.back}
                 </button>
               </div>
             </form>
@@ -1084,13 +1142,13 @@ function StoreScreen({
               setAddingStoreInMove(false);
             }}
           >
-            Cancel
+            {t.cancel}
           </button>
         </Modal>
       )}
 
       {confirmRemove && (
-        <Modal title={"Remove “" + confirmRemove.name + "”?"} onClose={() => setConfirmRemove(null)}>
+        <Modal title={t.removeItemTitle(confirmRemove.name)} onClose={() => setConfirmRemove(null)}>
           <div className="modal-actions">
             <button
               type="button"
@@ -1101,17 +1159,17 @@ function StoreScreen({
                 void run(() => api.deleteItem(token, it.id));
               }}
             >
-              Yes, Remove
+              {t.yesRemove}
             </button>
             <button type="button" className="btn btn-secondary" onClick={() => setConfirmRemove(null)}>
-              Cancel
+              {t.cancel}
             </button>
           </div>
         </Modal>
       )}
 
       {renaming && (
-        <Modal title="Rename store" onClose={() => setRenaming(false)}>
+        <Modal title={t.renameStoreTitle} onClose={() => setRenaming(false)}>
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -1119,13 +1177,13 @@ function StoreScreen({
               void run(() => api.renameStore(token, store.id, renameValue));
             }}
           >
-            <input className="input input-block" value={renameValue} onChange={(e) => setRenameValue(e.target.value)} aria-label="Store name" autoFocus />
+            <input className="input input-block" value={renameValue} onChange={(e) => setRenameValue(e.target.value)} aria-label={t.storeName} autoFocus />
             <div className="modal-actions">
               <button type="submit" className="btn btn-primary" disabled={!renameValue.trim()}>
-                Save Name
+                {t.saveName}
               </button>
               <button type="button" className="btn btn-secondary" onClick={() => setRenaming(false)}>
-                Cancel
+                {t.cancel}
               </button>
             </div>
           </form>
@@ -1133,8 +1191,8 @@ function StoreScreen({
       )}
 
       {deleting && (
-        <Modal title={"Delete " + store.name + "?"} onClose={() => setDeleting(false)}>
-          <p>This removes the {store.name} store and all items in it, for everyone.</p>
+        <Modal title={t.deleteStoreTitle(store.name)} onClose={() => setDeleting(false)}>
+          <p>{t.deleteStoreBody(store.name)}</p>
           <div className="modal-actions">
             <button
               type="button"
@@ -1144,18 +1202,18 @@ function StoreScreen({
                 void run(() => api.deleteStore(token, store.id)).then(() => go(backHref));
               }}
             >
-              Yes, Delete Store
+              {t.yesDeleteStore}
             </button>
             <button type="button" className="btn btn-secondary" onClick={() => setDeleting(false)}>
-              Cancel
+              {t.cancel}
             </button>
           </div>
         </Modal>
       )}
 
       {clearing && (
-        <Modal title="Clear crossed off items?" onClose={() => setClearing(false)}>
-          <p>This removes the crossed off items from {store.name}, for everyone.</p>
+        <Modal title={t.clearCrossedTitle} onClose={() => setClearing(false)}>
+          <p>{t.clearCrossedBody(store.name)}</p>
           <div className="modal-actions">
             <button
               type="button"
@@ -1165,10 +1223,10 @@ function StoreScreen({
                 void run(() => api.clearChecked(token, store.id));
               }}
             >
-              Yes, Clear Them
+              {t.yesClearThem}
             </button>
             <button type="button" className="btn btn-secondary" onClick={() => setClearing(false)}>
-              Cancel
+              {t.cancel}
             </button>
           </div>
         </Modal>
@@ -1194,6 +1252,7 @@ function StoresScreen({
   const [customStore, setCustomStore] = useState("");
   const [savingTemplate, setSavingTemplate] = useState(false);
   const boardToken = snap.board_token;
+  const t = useT();
 
   async function addStoreNamed(name: string) {
     const n = name.trim();
@@ -1203,26 +1262,26 @@ function StoresScreen({
 
   async function shareAll() {
     if (!boardToken) return;
-    const r = await shareLink("Shopping List – all stores", "Shared shopping list", boardLink(boardToken));
-    if (r === "copied") setBanner("Link copied! You can paste it into a message.");
-    else if (r === "failed") setBanner("Could not copy automatically. Link: " + boardLink(boardToken));
+    const r = await shareLink(t.shareAllTitle, t.shareAllText, boardLink(boardToken));
+    if (r === "copied") setBanner(t.linkCopied);
+    else if (r === "failed") setBanner(t.couldNotCopy + boardLink(boardToken));
   }
 
   return (
     <>
       <div className="nav-row">
         <a className="btn btn-back" href="#/lists">
-          ← My Lists
+          {t.backMyLists}
         </a>
         <button type="button" className="btn btn-share" onClick={shareAll}>
-          ↗ Share All Stores
+          {t.shareAllStores}
         </button>
       </div>
-      <h1 className="screen-title">Stores</h1>
-      <p className="hint">Tap a store to see its shopping list.</p>
+      <h1 className="screen-title">{t.stores}</h1>
+      <p className="hint">{t.tapStoreHint}</p>
 
       {snap.stores.length === 0 ? (
-        <p className="empty">No stores yet. Tap “＋ Add a Store” to add one.</p>
+        <p className="empty">{t.noStoresYet}</p>
       ) : (
         <ul className="card-list">
           {snap.stores.map((s) => {
@@ -1231,7 +1290,7 @@ function StoresScreen({
               <li key={s.id}>
                 <a className="pick-card store-card" href={"#/b/" + token + "/s/" + s.id}>
                   <span className="pick-title">{s.name}</span>
-                  <span className={"pick-sub" + (left === 0 ? " muted" : "")}>{itemsLeftLabel(left)}</span>
+                  <span className={"pick-sub" + (left === 0 ? " muted" : "")}>{itemsLeftLabel(left, t)}</span>
                   <span className="hub-arrow" aria-hidden="true">
                     ›
                   </span>
@@ -1244,15 +1303,15 @@ function StoresScreen({
 
       {!addOpen ? (
         <button type="button" className="btn btn-add-store btn-big" onClick={() => setAddOpen(true)} aria-expanded={false}>
-          ＋ Add a Store
+          {t.addAStore}
         </button>
       ) : (
-        <section className="card" aria-label="Add a store">
-          <h2>Add a Store</h2>
+        <section className="card" aria-label={t.addAStoreAria}>
+          <h2>{t.addAStoreTitle}</h2>
           <div className="chips">
             {STARTER_STORES.filter((n) => !snap.stores.some((s) => s.name.toLowerCase() === n.toLowerCase())).map((n) => (
-              <button key={n} type="button" className="btn btn-chip" onClick={() => void addStoreNamed(n)}>
-                ＋ {n}
+              <button key={n} type="button" className="btn btn-chip" onClick={() => void addStoreNamed(starterLabel(n, t))}>
+                ＋ {starterLabel(n, t)}
               </button>
             ))}
           </div>
@@ -1264,30 +1323,30 @@ function StoresScreen({
             }}
           >
             <label className="sr-only" htmlFor="new-store">
-              New store name
+              {t.newStoreName}
             </label>
             <input
               id="new-store"
               className="input"
               value={customStore}
               onChange={(e) => setCustomStore(e.target.value)}
-              placeholder="Other store name"
+              placeholder={t.otherStoreName}
               autoComplete="off"
               enterKeyHint="done"
             />
             <button type="submit" className="btn btn-primary" disabled={!customStore.trim()}>
-              Add Store
+              {t.addStore}
             </button>
           </form>
           <button type="button" className="btn btn-secondary btn-block" onClick={() => setAddOpen(false)}>
-            Done Adding Stores
+            {t.doneAddingStores}
           </button>
         </section>
       )}
 
       {snap.stores.length > 0 && (
         <button type="button" className="btn btn-secondary btn-big template-btn" onClick={() => setSavingTemplate(true)}>
-          📄 Save as Template
+          {t.saveAsTemplate}
         </button>
       )}
       {savingTemplate && <SaveTemplateModal snap={snap} onClose={() => setSavingTemplate(false)} />}
@@ -1328,6 +1387,7 @@ function ListView({
   const [rejoinTick, setRejoinTick] = useState(0);
   const profileRef = useRef(profile);
   profileRef.current = profile;
+  const t = useT();
 
   const refresh = useCallback(async () => {
     try {
@@ -1375,7 +1435,7 @@ function ListView({
   if (snap) {
     if (snap.scope === "store") viewingStore = snap.stores.find((x) => x.id === snap.focus_store_id)?.name ?? "";
     else if (storeId) viewingStore = snap.stores.find((x) => x.id === storeId)?.name ?? "";
-    else viewingStore = "All stores";
+    else viewingStore = "All stores"; // sent as-is; translated for display in Who's Here
   }
   const viewingRef = useRef(viewingStore);
   viewingRef.current = viewingStore;
@@ -1547,14 +1607,14 @@ function ListView({
 
   let body: ReactNode;
   if (loading && !snap) {
-    body = <p className="lead">Loading your list…</p>;
+    body = <p className="lead">{t.loadingList}</p>;
   } else if (!snap) {
     body = (
       <section className="card">
-        <h1>List not available</h1>
-        <p className="error">{error || "This list could not be loaded."}</p>
+        <h1>{t.listNotAvailable}</h1>
+        <p className="error">{error || t.listCouldNotLoad}</p>
         <a className="btn btn-primary" href="#/">
-          Go to Home
+          {t.goToHome}
         </a>
       </section>
     );
@@ -1563,7 +1623,7 @@ function ListView({
     body = store ? (
       <StoreScreen key={store.id} token={token} store={store} snap={snap} isBoard={false} run={run} setBanner={setBanner} />
     ) : (
-      <p className="error">This store is no longer available.</p>
+      <p className="error">{t.storeNotAvailable}</p>
     );
   } else if (storeId) {
     const store = snap.stores.find((s) => s.id === storeId);
@@ -1571,9 +1631,9 @@ function ListView({
       <StoreScreen key={store.id} token={token} store={store} snap={snap} isBoard={true} run={run} setBanner={setBanner} />
     ) : (
       <>
-        <p className="error">This store is no longer in this list.</p>
+        <p className="error">{t.storeNotInList}</p>
         <a className="btn btn-back" href={"#/b/" + token}>
-          ← Back to Stores
+          {t.backToStores}
         </a>
       </>
     );
@@ -1635,14 +1695,14 @@ function ListView({
             const msg: ChatMessage = {
               id: crypto.randomUUID(),
               fromPid: myPid,
-              fromName: displayName(profileRef.current),
+              fromName: profileRef.current.name.trim(),
               toPid,
               text,
               at: Date.now(),
             };
             void ch.send({ type: "broadcast", event: "chat", payload: msg });
             setMessages((prev) => [...prev, msg].slice(-50));
-            setBanner("Message sent.");
+            setBanner(t.messageSent);
           }}
         />
       )}
@@ -1660,6 +1720,7 @@ function ListView({
 }
 
 export default function App() {
+  const t = useT();
   // Fresh open of the bare site URL (no hash at all): jump straight back to the last-used list.
   // Tapping Home / the app title goes to "#/", which still shows the Home hub.
   useEffect(() => {
@@ -1694,9 +1755,9 @@ export default function App() {
         <Header size={size} setSize={setSize} />
         <main className="page">
           <section className="card">
-            <h1>Page not found</h1>
+            <h1>{t.pageNotFound}</h1>
             <a className="btn btn-primary" href="#/">
-              Go to Home
+              {t.goToHome}
             </a>
           </section>
         </main>

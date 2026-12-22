@@ -225,3 +225,66 @@ export function renameSavedTemplate(
     /* ignore */
   }
 }
+
+/* Template Preparation / Notes kept on this phone.
+   Used while the database does not have template notes yet (before
+   migration_template_notes.sql is run), and as a cache afterwards.
+   pending = true means the notes still need to be sent to the server. */
+export interface LocalNotes {
+  notes: string;
+  pending: boolean;
+}
+const NOTES_KEY = "sl.templateNotes";
+
+function loadAllNotes(): Record<string, LocalNotes> {
+  try {
+    const raw = localStorage.getItem(NOTES_KEY);
+    const v = raw ? (JSON.parse(raw) as Record<string, LocalNotes>) : {};
+    return v && typeof v === "object" ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+export function loadLocalNotes(token: string): LocalNotes | null {
+  const v = loadAllNotes()[token];
+  return v && typeof v.notes === "string" ? { notes: v.notes, pending: Boolean(v.pending) } : null;
+}
+
+export function saveLocalNotes(token: string, notes: string, pending: boolean): void {
+  try {
+    const all = loadAllNotes();
+    all[token] = { notes, pending };
+    localStorage.setItem(NOTES_KEY, JSON.stringify(all));
+  } catch {
+    /* ignore */
+  }
+}
+
+export const NOTES_MAX = 10000;
+
+/** Same clean-up as the server: normalise line endings, trim ends, cap length. */
+export function cleanNotes(notes: string): string {
+  return (notes ?? "").replace(/\r\n?/g, "\n").trim().slice(0, NOTES_MAX);
+}
+
+/* Remember (on this phone) that the database does not have template notes yet,
+   so later visits do not repeat calls that would fail. Rechecked after 10 minutes
+   so notes sync soon after migration_template_notes.sql is run. */
+const NOTES_MISSING_KEY = "sl.templateNotesMissing";
+export function notesRpcKnownMissing(): boolean {
+  try {
+    const v = Number(localStorage.getItem(NOTES_MISSING_KEY) || 0);
+    return v > 0 && Date.now() - v < 10 * 60 * 1000;
+  } catch {
+    return false;
+  }
+}
+export function setNotesRpcMissing(missing: boolean): void {
+  try {
+    if (missing) localStorage.setItem(NOTES_MISSING_KEY, String(Date.now()));
+    else localStorage.removeItem(NOTES_MISSING_KEY);
+  } catch {
+    /* ignore */
+  }
+}

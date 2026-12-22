@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { cleanPhone, dialablePhone } from "./lib/profile";
 import type { Profile } from "./lib/profile";
+import { localeFor, useLang, useT } from "./lib/i18n";
+import type { Strings } from "./lib/i18n";
 
 export interface Person {
   pid: string;
@@ -19,11 +21,15 @@ export interface ChatMessage {
   at: number;
 }
 
-export function displayName(p: { name: string }): string {
-  return p.name.trim() || "Guest";
+export function displayName(p: { name: string }, t?: Strings): string {
+  return p.name.trim() || (t ? t.guest : "Guest");
 }
 
-const QUICK_PHRASES = ["I'm here", "At checkout", "Got it", "On my way", "Call me"];
+/** "All stores" is broadcast in English as a fixed marker; show it in the viewer's language. */
+function viewingLabel(store: string, t: Strings): string {
+  return store === "All stores" ? t.allStores : store;
+}
+
 
 /* ---------------- Live button in the header ---------------- */
 
@@ -36,14 +42,15 @@ export function LiveButton({
   count: number;
   onClick: () => void;
 }) {
-  const label = status === "live" ? "Live (" + count + ")" : status === "connecting" ? "Connecting…" : "Offline";
+  const t = useT();
+  const label = status === "live" ? t.liveCount(count) : status === "connecting" ? t.connecting : t.offline;
   return (
     <button
       type="button"
       className={"status status-btn status-" + status}
       onClick={onClick}
       aria-haspopup="dialog"
-      aria-label={label + ". See who's here now"}
+      aria-label={label + t.seeWho}
     >
       <span className="status-dot" aria-hidden="true" />
       {label}
@@ -62,17 +69,18 @@ export function MessageToast({
   onDismiss: () => void;
   onReply: () => void;
 }) {
+  const t = useT();
   return (
     <div className="msg-toast" role="alert">
       <div className="msg-toast-text">
-        <strong>💬 {message.fromName || "Guest"}:</strong> {message.text}
+        <strong>💬 {message.fromName || t.guest}:</strong> {message.text}
       </div>
       <div className="msg-toast-actions">
         <button type="button" className="btn btn-primary" onClick={onReply}>
-          Reply
+          {t.reply}
         </button>
         <button type="button" className="btn btn-secondary" onClick={onDismiss}>
-          Dismiss
+          {t.dismiss}
         </button>
       </div>
     </div>
@@ -91,6 +99,7 @@ function Composer({
   onCancel: () => void;
 }) {
   const [text, setText] = useState("");
+  const t = useT();
   function send(t: string) {
     const v = t.trim().slice(0, 200);
     if (!v) return;
@@ -98,10 +107,10 @@ function Composer({
     setText("");
   }
   return (
-    <section className="composer" aria-label="Send a message">
-      <h3>Message {to ? displayName(to) : "everyone here"}</h3>
+    <section className="composer" aria-label={t.sendAMessage}>
+      <h3>{to ? t.messageTo(displayName(to, t)) : t.messageEveryoneHere}</h3>
       <div className="chips">
-        {QUICK_PHRASES.map((q) => (
+        {t.quickPhrases.map((q) => (
           <button key={q} type="button" className="btn btn-chip" onClick={() => send(q)}>
             {q}
           </button>
@@ -115,24 +124,24 @@ function Composer({
         }}
       >
         <label className="sr-only" htmlFor="msg-text">
-          Your message
+          {t.yourMessage}
         </label>
         <input
           id="msg-text"
           className="input"
           value={text}
           onChange={(e) => setText(e.target.value)}
-          placeholder="Type a message"
+          placeholder={t.typeAMessage}
           autoComplete="off"
           enterKeyHint="send"
           maxLength={200}
         />
         <button type="submit" className="btn btn-primary" disabled={!text.trim()}>
-          Send
+          {t.send}
         </button>
       </form>
       <button type="button" className="btn btn-secondary btn-block" onClick={onCancel}>
-        Cancel
+        {t.cancel}
       </button>
     </section>
   );
@@ -166,6 +175,8 @@ export function WhoIsHere({
   const [savedNote, setSavedNote] = useState("");
   const [composeTo, setComposeTo] = useState<Person | null | undefined>(initialComposeTo);
   const [editInfo, setEditInfo] = useState(!profile.name);
+  const t = useT();
+  const lang = useLang();
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
@@ -178,14 +189,14 @@ export function WhoIsHere({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal who" role="dialog" aria-modal="true" aria-label="Who's Here Now" onClick={(e) => e.stopPropagation()}>
+      <div className="modal who" role="dialog" aria-modal="true" aria-label={t.whoIsHereAria} onClick={(e) => e.stopPropagation()}>
         <div className="title-row">
-          <h2>👥 Who's Here Now</h2>
+          <h2>{t.whoIsHere}</h2>
           <button type="button" className="btn btn-secondary" onClick={onClose}>
-            Close
+            {t.close}
           </button>
         </div>
-        {!connected && <p className="hint">Connecting…</p>}
+        {!connected && <p className="hint">{t.connecting}</p>}
 
         {composeTo !== undefined ? (
           <Composer
@@ -200,10 +211,10 @@ export function WhoIsHere({
           <>
             <section className="who-section">
               <div className="title-row">
-                <h3>Your Info</h3>
+                <h3>{t.yourInfo}</h3>
                 {!editInfo && (
                   <button type="button" className="btn btn-quiet" onClick={() => setEditInfo(true)}>
-                    Edit
+                    {t.edit}
                   </button>
                 )}
               </div>
@@ -213,27 +224,27 @@ export function WhoIsHere({
                     e.preventDefault();
                     onSaveProfile({ name: name.trim().slice(0, 40), phone: cleanPhone(phone) });
                     setEditInfo(false);
-                    setSavedNote("Saved.");
+                    setSavedNote(t.savedDot);
                   }}
                 >
                   <label className="field-label" htmlFor="my-name">
-                    Your name
+                    {t.yourName}
                   </label>
-                  <input id="my-name" className="input input-block" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Peter" autoComplete="given-name" maxLength={40} />
+                  <input id="my-name" className="input input-block" value={name} onChange={(e) => setName(e.target.value)} placeholder={t.namePlaceholder} autoComplete="given-name" maxLength={40} />
                   <label className="field-label" htmlFor="my-phone">
-                    Your phone number (optional)
+                    {t.yourPhone}
                   </label>
-                  <input id="my-phone" className="input input-block" type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="Optional" autoComplete="tel" />
-                  <p className="hint">Saved on this phone only. People on this list can see your name, and your phone number if you add one.</p>
+                  <input id="my-phone" className="input input-block" type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder={t.optional} autoComplete="tel" />
+                  <p className="hint">{t.infoHint}</p>
                   <div className="modal-actions">
                     <button type="submit" className="btn btn-primary">
-                      Save My Info
+                      {t.saveMyInfo}
                     </button>
                   </div>
                 </form>
               ) : (
                 <p className="who-me">
-                  {profile.name || "Guest"}
+                  {profile.name || t.guest}
                   {profile.phone ? " · " + profile.phone : ""}
                   {savedNote && <span className="hint"> · {savedNote}</span>}
                 </p>
@@ -241,7 +252,7 @@ export function WhoIsHere({
             </section>
 
             <section className="who-section">
-              <h3>People viewing right now ({people.length})</h3>
+              <h3>{t.peopleViewing(people.length)}</h3>
               <ul className="people">
                 {sorted.map((p) => {
                   const me = p.pid === myPid;
@@ -250,25 +261,25 @@ export function WhoIsHere({
                     <li key={p.pid} className="person">
                       <div className="person-info">
                         <span className="person-name">
-                          {me ? displayName(profile) : displayName(p)}
-                          {me ? " (You)" : ""}
+                          {me ? displayName(profile, t) : displayName(p, t)}
+                          {me ? t.youParen : ""}
                         </span>
-                        {p.store && <span className="person-store">Viewing: {p.store}</span>}
+                        {p.store && <span className="person-store">{t.viewing}{viewingLabel(p.store, t)}</span>}
                       </div>
                       {!me && (
                         <div className="person-actions">
                           {dial && (
                             <>
                               <a className="btn btn-call" href={"tel:" + dial}>
-                                📞 Call
+                                {t.call}
                               </a>
                               <a className="btn btn-text" href={"sms:" + dial}>
-                                💬 Text
+                                {t.text}
                               </a>
                             </>
                           )}
                           <button type="button" className="btn btn-primary" onClick={() => setComposeTo(p)}>
-                            Message
+                            {t.message}
                           </button>
                         </div>
                       )}
@@ -278,26 +289,26 @@ export function WhoIsHere({
               </ul>
               {others.length > 0 && (
                 <button type="button" className="btn btn-secondary btn-block" onClick={() => setComposeTo(null)}>
-                  Message Everyone Here
+                  {t.messageEveryoneBtn}
                 </button>
               )}
-              {others.length === 0 && <p className="hint">Nobody else is viewing this list right now.</p>}
+              {others.length === 0 && <p className="hint">{t.nobodyElse}</p>}
             </section>
 
             {messages.length > 0 && (
               <section className="who-section">
-                <h3>Recent Messages</h3>
+                <h3>{t.recentMessages}</h3>
                 <ul className="msg-list">
                   {messages
                     .slice(-10)
                     .reverse()
                     .map((m) => (
                       <li key={m.id} className="msg-item">
-                        <strong>{m.fromPid === myPid ? "You" : m.fromName || "Guest"}</strong>
-                        {m.toPid && m.fromPid === myPid ? " → " + displayName(people.find((p) => p.pid === m.toPid) ?? { name: "" }) : ""}
+                        <strong>{m.fromPid === myPid ? t.you : m.fromName || t.guest}</strong>
+                        {m.toPid && m.fromPid === myPid ? " → " + displayName(people.find((p) => p.pid === m.toPid) ?? { name: "" }, t) : ""}
                         {": "}
                         {m.text}
-                        <span className="msg-time"> · {new Date(m.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</span>
+                        <span className="msg-time"> · {new Date(m.at).toLocaleTimeString(localeFor(lang), { hour: "numeric", minute: "2-digit" })}</span>
                       </li>
                     ))}
                 </ul>
