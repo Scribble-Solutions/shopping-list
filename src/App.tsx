@@ -10,6 +10,7 @@ import { api, friendlyError } from "./lib/api";
 import type { Item, Snapshot, Store } from "./lib/api";
 import { isConfigured, supabase } from "./lib/supabase";
 import { boardLink, shareLink, storeLink } from "./lib/share";
+import { SaveTemplateModal, ShareAppModal, TemplateView, TemplatesScreen } from "./Templates";
 import { parseItems, splitVoiceLines } from "./lib/voiceParser";
 import { getSpeechRecognition, isIOS, joinResults } from "./lib/speech";
 import type { SpeechRecognitionLike } from "./lib/speech";
@@ -35,6 +36,8 @@ import type { ActiveList, RecentList, TextSize } from "./lib/storage";
    #/b/<boardToken>            Stores screen for a list
    #/b/<boardToken>/s/<storeId>  One store's items (inside the full list)
    #/s/<storeToken>            Shared single-store link
+   #/templates                 Templates saved on this phone
+   #/t/<templateToken>         One template (also the shared template link)
 ------------------------------------------ */
 
 type Route =
@@ -42,6 +45,8 @@ type Route =
   | { kind: "lists" }
   | { kind: "board"; token: string; storeId?: string }
   | { kind: "store"; token: string }
+  | { kind: "templates" }
+  | { kind: "template"; token: string }
   | { kind: "unknown" };
 
 const TOKEN = "([A-Za-z0-9_-]{16,64})";
@@ -55,6 +60,9 @@ function parseHash(): Route {
   m = h.match(new RegExp("^/s/" + TOKEN + "/?$"));
   if (m) return { kind: "store", token: m[1] };
   if (h === "/lists" || h === "/lists/") return { kind: "lists" };
+  if (h === "/templates" || h === "/templates/") return { kind: "templates" };
+  m = h.match(new RegExp("^/t/" + TOKEN + "/?$"));
+  if (m) return { kind: "template", token: m[1] };
   if (h === "" || h === "/") return { kind: "home" };
   return { kind: "unknown" };
 }
@@ -176,6 +184,7 @@ function Home({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => voi
   const [active] = useState<ActiveList | null>(loadActive);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [qrOpen, setQrOpen] = useState(false);
 
   const activeEntry = active ? recent.find((r) => r.token === active.token) : undefined;
   const activeLabel = activeEntry?.label;
@@ -240,9 +249,21 @@ function Home({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => voi
             )}
           </section>
         )}
+        <button type="button" className="hub-card hub-card-templates" onClick={() => go("#/templates")}>
+          <span className="hub-title">📄 Templates</span>
+          <span className="hub-sub">Reuse saved lists like “Christmas Dinner”</span>
+          <span className="hub-arrow" aria-hidden="true">
+            ›
+          </span>
+        </button>
+
+        <button type="button" className="btn btn-secondary btn-big share-app-btn" onClick={() => setQrOpen(true)}>
+          ▦ Share App (QR Code)
+        </button>
         {!isConfigured && <p className="error">The list service is not set up yet.</p>}
         {error && <p className="error">{error}</p>}
       </main>
+      {qrOpen && <ShareAppModal onClose={() => setQrOpen(false)} />}
     </>
   );
 }
@@ -783,6 +804,7 @@ function StoreScreen({
   const [clearing, setClearing] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState<Item | null>(null);
   const [expandedItemId, setExpandedItemId] = useState<string | null>(null);
+  const [savingTemplate, setSavingTemplate] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const items = snap.items.filter((i) => i.store_id === store.id);
@@ -960,10 +982,18 @@ function StoreScreen({
           <h2 className="section-title">Crossed Off ({done.length})</h2>
           <p className="hint">Tap the circle to put an item back on the list.</p>
           <ul className="items">{done.map(renderItem)}</ul>
+          <p className="hint cleanup-note">Crossed-off items are removed automatically after 3 days. Save as a template to reuse them anytime.</p>
+          <button type="button" className="btn btn-secondary template-btn" onClick={() => setSavingTemplate(true)}>
+            📄 Save as Template
+          </button>
           <button type="button" className="btn btn-secondary clear-btn" onClick={() => setClearing(true)}>
             Clear Crossed Off ({done.length})
           </button>
         </section>
+      )}
+
+      {savingTemplate && (
+        <SaveTemplateModal snap={snap} onlyStoreId={isBoard ? undefined : store.id} onClose={() => setSavingTemplate(false)} />
       )}
 
       {moveItem && (
@@ -1159,6 +1189,7 @@ function StoresScreen({
 }) {
   const [addOpen, setAddOpen] = useState(false);
   const [customStore, setCustomStore] = useState("");
+  const [savingTemplate, setSavingTemplate] = useState(false);
   const boardToken = snap.board_token;
 
   async function addStoreNamed(name: string) {
@@ -1250,6 +1281,13 @@ function StoresScreen({
           </button>
         </section>
       )}
+
+      {snap.stores.length > 0 && (
+        <button type="button" className="btn btn-secondary btn-big template-btn" onClick={() => setSavingTemplate(true)}>
+          📄 Save as Template
+        </button>
+      )}
+      {savingTemplate && <SaveTemplateModal snap={snap} onClose={() => setSavingTemplate(false)} />}
     </>
   );
 }
@@ -1644,6 +1682,9 @@ export default function App() {
     return <ListView key={route.token} token={route.token} storeId={route.storeId} size={size} setSize={setSize} />;
   if (route.kind === "store") return <ListView key={"s" + route.token} token={route.token} size={size} setSize={setSize} />;
   if (route.kind === "lists") return <MyLists size={size} setSize={setSize} />;
+  if (route.kind === "templates") return <TemplatesScreen header={<Header size={size} setSize={setSize} />} />;
+  if (route.kind === "template")
+    return <TemplateView key={route.token} token={route.token} header={<Header size={size} setSize={setSize} />} />;
   if (route.kind === "unknown")
     return (
       <>

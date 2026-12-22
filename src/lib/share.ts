@@ -10,6 +10,10 @@ export function storeLink(storeToken: string): string {
   return appBaseUrl() + "#/s/" + storeToken;
 }
 
+export function templateLink(templateToken: string): string {
+  return appBaseUrl() + "#/t/" + templateToken;
+}
+
 export async function shareLink(title: string, text: string, url: string): Promise<"shared" | "copied" | "failed"> {
   if (navigator.share) {
     try {

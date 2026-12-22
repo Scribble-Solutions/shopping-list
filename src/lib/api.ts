@@ -24,6 +24,21 @@ export interface Snapshot {
   stores: Store[];
   items: Item[];
   new_store_id?: string;
+  applied_items?: number;
+  applied_stores?: number;
+}
+
+export interface TemplateStore {
+  name: string;
+  items: string[];
+}
+
+export interface Template {
+  id: string;
+  share_token: string;
+  name: string;
+  payload: { stores: TemplateStore[] };
+  created_at: string;
 }
 
 async function rpc<T>(fn: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -50,11 +65,18 @@ export const api = {
     rpc<Snapshot>("sl_move_item", { p_token: token, p_item_id: itemId, p_to_store_id: toStoreId }),
   clearChecked: (token: string, storeId: string) =>
     rpc<Snapshot>("sl_clear_checked", { p_token: token, p_store_id: storeId }),
+  createTemplate: (name: string, payload: { stores: TemplateStore[] }) =>
+    rpc<Template>("sl_create_template", { p_name: name, p_payload: payload }),
+  getTemplate: (token: string) => rpc<Template>("sl_get_template", { p_token: token }),
+  applyTemplate: (boardToken: string, templateToken: string) =>
+    rpc<Snapshot>("sl_apply_template", { p_board_token: boardToken, p_template_token: templateToken }),
 };
 
 export function friendlyError(e: unknown): string {
   const msg = e instanceof Error ? e.message : String(e);
   if (msg.includes("LIST_NOT_FOUND")) return "This list link was not found. It may have been deleted.";
+  if (msg.includes("TEMPLATE_NOT_FOUND")) return "This template link was not found.";
+  if (msg.includes("TEMPLATE_EMPTY")) return "There is nothing to save in this template yet.";
   if (msg.includes("NOT_CONFIGURED")) return "The list service is not set up yet.";
   if (msg.includes("NOT_ALLOWED")) return "This link does not allow that change.";
   if (/fetch|network|Failed to fetch/i.test(msg)) return "No connection. Please check your internet and try again.";

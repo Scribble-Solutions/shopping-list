@@ -253,3 +253,21 @@ h2 { font-size: 1.2rem; margin: 0 0 10px; }
 
 .fallback-dictation { display: flex; flex-direction: column; gap: 12px; }
 .fallback-textarea { min-height: 110px; resize: vertical; }
+
+/* Templates, 3-day cleanup note, Share App QR */
+.hub-card-templates { border-color: #fde68a; }
+.share-app-btn { width: 100%; }
+.template-btn { width: 100%; margin-top: 12px; }
+.cleanup-note { margin-top: 14px; }
+.stack-actions { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
+.stack-actions .btn { width: 100%; }
+.saved-note { font-size: 1.05rem; }
+.check-option { display: flex; align-items: center; gap: 12px; margin: 16px 0 8px; font-weight: 700; min-height: 48px; cursor: pointer; }
+.check-option input { width: 32px; height: 32px; accent-color: var(--primary); flex: none; }
+.template-card { border-left: 8px solid #d97706; }
+.template-items { margin: 0; padding-left: 1.4em; display: flex; flex-direction: column; gap: 6px; }
+.template-items li { font-size: 1.1rem; font-weight: 600; overflow-wrap: anywhere; }
+.qr-box { display: flex; justify-content: center; margin: 14px 0 8px; }
+.qr-svg { width: min(78vw, 340px); }
+.qr-svg svg { width: 100%; height: auto; display: block; shape-rendering: crispEdges; }
+.qr-url { text-align: center; font-size: 0.8rem; color: var(--muted); overflow-wrap: anywhere; margin: 0; }

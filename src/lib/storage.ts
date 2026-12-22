@@ -129,3 +129,42 @@ export function saveVoiceDraft(key: string, lines: string[]): void {
     /* ignore */
   }
 }
+
+/* Templates saved or opened on this phone (the templates themselves live in the cloud). */
+export interface SavedTemplate {
+  token: string;
+  name: string;
+  stores: number;
+  items: number;
+  savedAt: number;
+}
+
+const TEMPLATES_KEY = "sl.templates";
+
+export function loadTemplates(): SavedTemplate[] {
+  try {
+    const raw = localStorage.getItem(TEMPLATES_KEY);
+    const list = raw ? (JSON.parse(raw) as SavedTemplate[]) : [];
+    return Array.isArray(list) ? list.sort((a, b) => b.savedAt - a.savedAt) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function rememberTemplate(t: Omit<SavedTemplate, "savedAt">): void {
+  try {
+    const list = loadTemplates().filter((x) => x.token !== t.token);
+    list.unshift({ ...t, savedAt: Date.now() });
+    localStorage.setItem(TEMPLATES_KEY, JSON.stringify(list.slice(0, 50)));
+  } catch {
+    /* ignore */
+  }
+}
+
+export function forgetTemplate(token: string): void {
+  try {
+    localStorage.setItem(TEMPLATES_KEY, JSON.stringify(loadTemplates().filter((x) => x.token !== token)));
+  } catch {
+    /* ignore */
+  }
+}
