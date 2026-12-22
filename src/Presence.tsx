@@ -250,7 +250,7 @@ export function WhoIsHere({
                     <li key={p.pid} className="person">
                       <div className="person-info">
                         <span className="person-name">
-                          {displayName(p)}
+                          {me ? displayName(profile) : displayName(p)}
                           {me ? " (You)" : ""}
                         </span>
                         {p.store && <span className="person-store">Viewing: {p.store}</span>}

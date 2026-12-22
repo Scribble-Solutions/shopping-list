@@ -1339,39 +1339,45 @@ function ListView({
   const viewingRef = useRef(viewingStore);
   viewingRef.current = viewingStore;
 
-  // Presence tracks are coalesced (at most one every ~1.2 s, latest state wins) so quick
-  // store switches or saving Your Info never hit Supabase's "presence rate limit".
+  // Presence updates: send promptly, but never faster than one every ~1.2 s (latest state
+  // wins), so quick store switches or saving Your Info never hit Supabase's
+  // "presence rate limit". A short poll also re-sends if the change was not delivered yet.
   const lastTrackAt = useRef(0);
-  const trackTimer = useRef<number | null>(null);
+  const lastSent = useRef("");
+  const whoRef = useRef(new Map<string, { name: string; phone: string; store: string }>());
   const subscribedRef = useRef(false);
-  const sendTrack = useCallback(() => {
+  const currentPayload = () => ({
+    pid: myPid,
+    name: profileRef.current.name.trim().slice(0, 40),
+    phone: profileRef.current.phone.trim().slice(0, 25),
+    store: viewingRef.current,
+  });
+  const sendTrack = useCallback((force = false) => {
     const ch = channelRef.current;
     if (!ch || !subscribedRef.current) return;
+    const payload = currentPayload();
+    const key = JSON.stringify(payload);
+    if (!force && key === lastSent.current) return;
+    if (Date.now() - lastTrackAt.current < 1200) return; // the poll below will send it
     lastTrackAt.current = Date.now();
-    void ch.track({
-      pid: myPid,
-      name: profileRef.current.name.trim().slice(0, 40),
-      phone: profileRef.current.phone.trim().slice(0, 25),
-      store: viewingRef.current,
-    });
+    lastSent.current = key;
+    void ch.track(payload);
+    // Supabase sometimes does not relay presence *updates* (e.g. a changed name) to other
+    // clients, so also announce our info over broadcast, which is delivered reliably.
+    void ch.send({ type: "broadcast", event: "who", payload });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [myPid]);
 
-  const trackSelf = useCallback(() => {
-    if (trackTimer.current) return; // a trailing send is already scheduled
-    const wait = 1200 - (Date.now() - lastTrackAt.current);
-    if (wait <= 0) {
-      sendTrack();
-      return;
-    }
-    trackTimer.current = window.setTimeout(() => {
-      trackTimer.current = null;
-      sendTrack();
-    }, wait);
-  }, [sendTrack]);
+  const trackSelf = useCallback(() => sendTrack(), [sendTrack]);
 
   useEffect(() => {
     trackSelf();
   }, [viewingStore, profile, trackSelf]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => sendTrack(), 1500);
+    return () => window.clearInterval(id);
+  }, [sendTrack]);
 
   // Live updates: database triggers broadcast "changed" on board:<board_id>.
   const boardId = snap?.board_id;
@@ -1387,13 +1393,17 @@ function ListView({
       const state = channel.presenceState<{ pid: string; name?: string; phone?: string; store?: string }>();
       const list: Person[] = [];
       for (const key of Object.keys(state)) {
-        const meta = state[key][0];
+        const metas = state[key];
+        // The newest metadata is the last entry.
+        const meta = metas[metas.length - 1];
         if (!meta) continue;
+        const pid = meta.pid || key;
+        const known = whoRef.current.get(pid);
         list.push({
-          pid: meta.pid || key,
-          name: typeof meta.name === "string" ? meta.name : "",
-          phone: typeof meta.phone === "string" ? meta.phone : "",
-          store: typeof meta.store === "string" ? meta.store : "",
+          pid,
+          name: known ? known.name : typeof meta.name === "string" ? meta.name : "",
+          phone: known ? known.phone : typeof meta.phone === "string" ? meta.phone : "",
+          store: known ? known.store : typeof meta.store === "string" ? meta.store : "",
         });
       }
       setPeople(list);
@@ -1401,8 +1411,24 @@ function ListView({
     channel
       .on("broadcast", { event: "changed" }, () => scheduleRefresh())
       .on("presence", { event: "sync" }, readPeople)
-      .on("presence", { event: "join" }, readPeople)
+      .on("presence", { event: "join" }, () => {
+          readPeople();
+          // Tell anyone who just joined who we are (they may have missed earlier updates).
+          const ch = channelRef.current;
+          if (ch && subscribedRef.current) void ch.send({ type: "broadcast", event: "who", payload: currentPayload() });
+        })
       .on("presence", { event: "leave" }, readPeople)
+      .on("broadcast", { event: "who" }, ({ payload }) => {
+        const w = payload as { pid?: string; name?: string; phone?: string; store?: string };
+        if (!w || typeof w.pid !== "string" || w.pid === myPid) return;
+        const upd = {
+          name: typeof w.name === "string" ? w.name.slice(0, 40) : "",
+          phone: typeof w.phone === "string" ? w.phone.slice(0, 25) : "",
+          store: typeof w.store === "string" ? w.store.slice(0, 60) : "",
+        };
+        whoRef.current.set(w.pid, upd);
+        setPeople((prev) => prev.map((p) => (p.pid === w!.pid ? { ...p, ...upd } : p)));
+      })
       .on("broadcast", { event: "chat" }, ({ payload }) => {
         const m = payload as ChatMessage;
         if (!m || typeof m.text !== "string" || m.fromPid === myPid) return;
@@ -1416,7 +1442,8 @@ function ListView({
           setStatus("live");
           subscribedRef.current = true;
           lastTrackAt.current = 0;
-          trackSelf();
+          lastSent.current = "";
+          sendTrack(true);
           void refresh();
         } else if (st === "CHANNEL_ERROR" || st === "TIMED_OUT" || st === "CLOSED") {
           if (channelRef.current === channel) subscribedRef.current = false;
@@ -1454,10 +1481,7 @@ function ListView({
       channelRef.current = null;
       subscribedRef.current = false;
       if (rejoinTimer.current) window.clearTimeout(rejoinTimer.current);
-      if (trackTimer.current) {
-        window.clearTimeout(trackTimer.current);
-        trackTimer.current = null;
-      }
+
       void client.removeChannel(channel);
       document.removeEventListener("visibilitychange", wake);
       window.removeEventListener("focus", wake);
@@ -1466,7 +1490,7 @@ function ListView({
       window.removeEventListener("offline", offline);
       window.clearInterval(poll);
     };
-  }, [boardId, refresh, scheduleRefresh, myPid, trackSelf, rejoinTick]);
+  }, [boardId, refresh, scheduleRefresh, myPid, sendTrack, rejoinTick]);
 
   async function run(fn: () => Promise<Snapshot>) {
     try {
