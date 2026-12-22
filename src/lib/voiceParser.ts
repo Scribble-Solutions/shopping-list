@@ -36,7 +36,9 @@ function capitalize(s: string): string {
 
 export function parseItems(text: string): string[] {
   if (!text) return [];
-  const parts = text
+  let cleaned = text.trim();
+  for (const re of TRAILING_FILLERS) cleaned = cleaned.replace(re, "").trim();
+  const parts = cleaned
     .split(SEPARATORS)
     .map(cleanOne)
     .filter((s) => s.length > 0 && !/^(and|et|plus|also)$/i.test(s))
