@@ -983,17 +983,20 @@ function StoreScreen({
           <p className="hint">Tap the circle to put an item back on the list.</p>
           <ul className="items">{done.map(renderItem)}</ul>
           <p className="hint cleanup-note">Crossed-off items are removed automatically after 3 days. Save as a template to reuse them anytime.</p>
-          <button type="button" className="btn btn-secondary template-btn" onClick={() => setSavingTemplate(true)}>
-            📄 Save as Template
-          </button>
           <button type="button" className="btn btn-secondary clear-btn" onClick={() => setClearing(true)}>
             Clear Crossed Off ({done.length})
           </button>
         </section>
       )}
 
+      {items.length > 0 && (
+        <button type="button" className="btn btn-secondary btn-big template-btn" onClick={() => setSavingTemplate(true)}>
+          📄 Save as Template
+        </button>
+      )}
+
       {savingTemplate && (
-        <SaveTemplateModal snap={snap} onlyStoreId={isBoard ? undefined : store.id} onClose={() => setSavingTemplate(false)} />
+        <SaveTemplateModal snap={snap} onlyStoreId={store.id} onClose={() => setSavingTemplate(false)} />
       )}
 
       {moveItem && (

@@ -310,10 +310,13 @@ $$;
 
 
 -- ============================================================
--- Migration: 3-day cleanup of crossed-off items + templates
+-- Migration: 3-day cleanup of crossed-off items + store-independent templates
 -- ============================================================
--- ShoppingList migration: 3-day cleanup of crossed-off items + named, shareable templates.
--- Non-destructive: adds one nullable column, one table, and new/updated functions.
+-- ShoppingList migration: 3-day cleanup of crossed-off items + named, shareable,
+-- STORE-INDEPENDENT templates (a template is just a flat list of item names).
+-- Idempotent and non-destructive: safe on a fresh schema.sql DB, on a DB that never
+-- ran the earlier templates migration, and on a DB that already has the earlier
+-- store-grouped templates table (its rows are flattened into item lists).
 
 -- 1) When was an item crossed off?
 alter table public.sl_items add column if not exists checked_at timestamptz;
@@ -359,68 +362,95 @@ begin
 end
 $$;
 
--- 2) Templates
+-- 2) Templates: { id, share_token, name, items: ["Turkey", "Potatoes", ...], created_at }
 create table if not exists public.sl_templates (
   id uuid primary key default gen_random_uuid(),
   share_token text unique not null,
   name text not null check (char_length(name) between 1 and 80),
-  payload jsonb not null,
+  items jsonb not null default '[]'::jsonb,
   created_at timestamptz not null default now()
 );
+alter table public.sl_templates add column if not exists items jsonb;
 alter table public.sl_templates enable row level security;
 revoke all on public.sl_templates from anon, authenticated;
 
--- Validate + normalise a template payload:
--- { "stores": [ { "name": "Costco", "items": ["Milk", ...] }, ... ] }
-create or replace function public.sl_clean_template_payload(p_payload jsonb) returns jsonb
+-- Validate + normalise a template item list: a JSON array of strings ->
+-- trimmed, whitespace-collapsed, blanks removed, de-duplicated case-insensitively
+-- (first spelling kept), at most 1000 items.
+create or replace function public.sl_clean_template_items(p_items jsonb) returns jsonb
 language plpgsql immutable set search_path = public as $$
-declare v_store jsonb; v_item jsonb; v_name text; v_items jsonb; v_out jsonb := '[]'::jsonb;
-        v_seen text[] := '{}'; v_seen_items text[]; v_count int := 0;
+declare v_item jsonb; v_name text; v_out jsonb := '[]'::jsonb; v_seen text[] := '{}';
 begin
-  if p_payload is null or jsonb_typeof(p_payload) <> 'object' or jsonb_typeof(p_payload->'stores') <> 'array' then
+  if p_items is null or jsonb_typeof(p_items) <> 'array' then
     raise exception 'TEMPLATE_EMPTY' using errcode = '22023';
   end if;
-  for v_store in select * from jsonb_array_elements(p_payload->'stores') loop
-    if jsonb_typeof(v_store) <> 'object' then continue; end if;
-    if btrim(coalesce(v_store->>'name', '')) = '' then continue; end if;
-    v_name := public.sl_clean_name(v_store->>'name', 60);
+  for v_item in select * from jsonb_array_elements(p_items) loop
+    if jsonb_typeof(v_item) <> 'string' or btrim(v_item #>> '{}') = '' then continue; end if;
+    v_name := public.sl_clean_name(v_item #>> '{}', 120);
     if lower(v_name) = any(v_seen) then continue; end if;
-    if coalesce(array_length(v_seen, 1), 0) >= 50 then exit; end if;
+    if coalesce(array_length(v_seen, 1), 0) >= 1000 then exit; end if;
     v_seen := v_seen || lower(v_name);
-    v_items := '[]'::jsonb;
-    v_seen_items := '{}';
-    if jsonb_typeof(v_store->'items') = 'array' then
-      for v_item in select * from jsonb_array_elements(v_store->'items') loop
-        if jsonb_typeof(v_item) = 'string' and btrim(v_item #>> '{}') <> '' then
-          if lower(public.sl_clean_name(v_item #>> '{}', 120)) = any(v_seen_items) then continue; end if;
-          if v_count >= 1000 then exit; end if;
-          v_seen_items := v_seen_items || lower(public.sl_clean_name(v_item #>> '{}', 120));
-          v_items := v_items || to_jsonb(public.sl_clean_name(v_item #>> '{}', 120));
-          v_count := v_count + 1;
-        end if;
-      end loop;
-    end if;
-    v_out := v_out || jsonb_build_array(jsonb_build_object('name', v_name, 'items', v_items));
+    v_out := v_out || to_jsonb(v_name);
   end loop;
   if jsonb_array_length(v_out) = 0 then
     raise exception 'TEMPLATE_EMPTY' using errcode = '22023';
   end if;
-  return jsonb_build_object('stores', v_out);
+  return v_out;
 end
 $$;
 
-create or replace function public.sl_create_template(p_name text, p_payload jsonb) returns jsonb
+-- Upgrade path: if the earlier store-grouped "payload" column exists, flatten its
+-- items (across all of its stores) into "items", then drop "payload".
+do $$
+declare v_row record; v_flat jsonb; v_store jsonb;
+begin
+  if exists (select 1 from information_schema.columns
+              where table_schema = 'public' and table_name = 'sl_templates' and column_name = 'payload') then
+    for v_row in execute 'select id, payload from public.sl_templates where items is null' loop
+      v_flat := '[]'::jsonb;
+      if jsonb_typeof(v_row.payload) = 'object' and jsonb_typeof(v_row.payload->'stores') = 'array' then
+        for v_store in select * from jsonb_array_elements(v_row.payload->'stores') loop
+          if jsonb_typeof(v_store->'items') = 'array' then
+            v_flat := v_flat || (v_store->'items');
+          end if;
+        end loop;
+      elsif jsonb_typeof(v_row.payload) = 'array' then
+        v_flat := v_row.payload;
+      end if;
+      begin
+        v_flat := public.sl_clean_template_items(v_flat);
+      exception when others then
+        v_flat := '[]'::jsonb;
+      end;
+      update public.sl_templates set items = v_flat where id = v_row.id;
+    end loop;
+    alter table public.sl_templates drop column payload;
+  end if;
+end
+$$;
+update public.sl_templates set items = '[]'::jsonb where items is null;
+alter table public.sl_templates alter column items set default '[]'::jsonb;
+alter table public.sl_templates alter column items set not null;
+
+-- Remove the earlier store-grouped helpers/RPCs if they exist. sl_create_template is
+-- dropped too because its 2nd parameter is renamed (p_payload -> p_items), which
+-- CREATE OR REPLACE cannot do.
+drop function if exists public.sl_create_template(text, jsonb);
+drop function if exists public.sl_clean_template_payload(jsonb);
+drop function if exists public.sl_apply_template(text, text);
+
+create or replace function public.sl_create_template(p_name text, p_items jsonb) returns jsonb
 language plpgsql volatile security definer set search_path = public as $$
 declare v_row public.sl_templates;
 begin
   if (select count(*) from public.sl_templates where created_at > now() - interval '1 hour') > 500 then
     raise exception 'TRY_LATER' using errcode = '54000';
   end if;
-  insert into public.sl_templates(share_token, name, payload)
-  values (public.sl_new_token(), public.sl_clean_name(p_name, 80), public.sl_clean_template_payload(p_payload))
+  insert into public.sl_templates(share_token, name, items)
+  values (public.sl_new_token(), public.sl_clean_name(p_name, 80), public.sl_clean_template_items(p_items))
   returning * into v_row;
   return jsonb_build_object('id', v_row.id, 'share_token', v_row.share_token, 'name', v_row.name,
-                            'payload', v_row.payload, 'created_at', v_row.created_at);
+                            'items', v_row.items, 'created_at', v_row.created_at);
 end
 $$;
 
@@ -436,19 +466,35 @@ begin
     raise exception 'TEMPLATE_NOT_FOUND' using errcode = 'P0002';
   end if;
   return jsonb_build_object('id', v_row.id, 'share_token', v_row.share_token, 'name', v_row.name,
-                            'payload', v_row.payload, 'created_at', v_row.created_at);
+                            'items', v_row.items, 'created_at', v_row.created_at);
 end
 $$;
 
--- Prepopulate a board from a template. Stores matched by name (case-insensitive);
--- missing stores are added; items already on that store's To Buy list are skipped;
--- an item that is crossed off on that store is put back on the To Buy list.
-create or replace function public.sl_apply_template(p_board_token text, p_template_token text) returns jsonb
+-- Add a template's items to ONE store.
+-- p_token: a full-board token (#/b/..., p_store_id picks the store) OR a
+-- single-store token (#/s/..., always its own store; p_store_id may be null or must match).
+-- For each template item: if the same name (case-insensitive) is already on that
+-- store's To Buy list it is left alone; if it is crossed off there it is put back
+-- (checked = false, checked_at = null); otherwise it is added (checked = false).
+-- Item inserts/updates fire the sl_items trigger, which broadcasts "changed" on
+-- 'board:<board id>'; an explicit ping is also sent so every viewer refreshes.
+create or replace function public.sl_apply_template_to_store(p_token text, p_store_id uuid, p_template_token text) returns jsonb
 language plpgsql volatile security definer set search_path = public as $$
-declare r record; t public.sl_templates; v_store jsonb; v_item jsonb; v_store_id uuid; v_name text;
-        v_existing uuid; v_existing_checked boolean; v_added int := 0; v_new_stores int := 0;
+declare r record; t public.sl_templates; v_store_id uuid; v_item jsonb; v_name text;
+        v_existing uuid; v_existing_checked boolean; v_added int := 0; v_restored int := 0;
 begin
-  r := public.sl_resolve(p_board_token);
+  r := public.sl_resolve(p_token);
+  if r.scope = 'store' then
+    if p_store_id is not null and p_store_id <> r.store_id then
+      raise exception 'NOT_ALLOWED' using errcode = '42501';
+    end if;
+    v_store_id := r.store_id;
+  else
+    v_store_id := p_store_id;
+  end if;
+  if v_store_id is null or not exists (select 1 from public.sl_stores where id = v_store_id and board_id = r.board_id) then
+    raise exception 'STORE_NOT_FOUND' using errcode = 'P0002';
+  end if;
   if p_template_token is null or char_length(p_template_token) < 16 or char_length(p_template_token) > 64 then
     raise exception 'TEMPLATE_NOT_FOUND' using errcode = 'P0002';
   end if;
@@ -458,50 +504,41 @@ begin
   end if;
   perform public.sl_purge_old_checked(r.board_id);
 
-  for v_store in select * from jsonb_array_elements(t.payload->'stores') loop
-    v_store_id := null;
-    select s.id into v_store_id from public.sl_stores s
-     where s.board_id = r.board_id and lower(s.name) = lower(v_store->>'name')
-     order by s.position, s.created_at limit 1;
-    if v_store_id is null then
-      if (select count(*) from public.sl_stores where board_id = r.board_id) >= 50 then continue; end if;
-      insert into public.sl_stores(board_id, name, share_token, position)
-      values (r.board_id, v_store->>'name', public.sl_new_token(),
-              coalesce((select max(position) + 1 from public.sl_stores where board_id = r.board_id), 0))
-      returning id into v_store_id;
-      v_new_stores := v_new_stores + 1;
-    end if;
-    -- A single-store share link may only add items to its own store.
-    if r.scope = 'store' and v_store_id <> r.store_id then continue; end if;
-
-    for v_item in select * from jsonb_array_elements(coalesce(v_store->'items', '[]'::jsonb)) loop
-      v_name := v_item #>> '{}';
-      v_existing := null;
-      select i.id, i.checked into v_existing, v_existing_checked from public.sl_items i
-       where i.store_id = v_store_id and lower(i.name) = lower(v_name)
-       order by i.checked, i.created_at limit 1;
-      if v_existing is not null then
-        if v_existing_checked then
-          update public.sl_items set checked = false, checked_at = null, updated_at = now() where id = v_existing;
-          v_added := v_added + 1;
-        end if;
-        continue;
+  for v_item in select * from jsonb_array_elements(coalesce(t.items, '[]'::jsonb)) loop
+    if jsonb_typeof(v_item) <> 'string' then continue; end if;
+    v_name := v_item #>> '{}';
+    v_existing := null;
+    v_existing_checked := null;
+    select i.id, i.checked into v_existing, v_existing_checked from public.sl_items i
+     where i.store_id = v_store_id and lower(i.name) = lower(v_name)
+     order by i.checked, i.created_at limit 1;
+    if v_existing is not null then
+      if v_existing_checked then
+        update public.sl_items set checked = false, checked_at = null, updated_at = now() where id = v_existing;
+        v_restored := v_restored + 1;
       end if;
-      if (select count(*) from public.sl_items where store_id = v_store_id) >= 500 then continue; end if;
-      insert into public.sl_items(board_id, store_id, name, position)
-      values (r.board_id, v_store_id, v_name,
-              coalesce((select max(position) + 1 from public.sl_items where store_id = v_store_id), 0));
-      v_added := v_added + 1;
-    end loop;
+      continue;
+    end if;
+    if (select count(*) from public.sl_items where store_id = v_store_id) >= 500 then continue; end if;
+    insert into public.sl_items(board_id, store_id, name, checked, position)
+    values (r.board_id, v_store_id, v_name, false,
+            coalesce((select max(position) + 1 from public.sl_items where store_id = v_store_id), 0));
+    v_added := v_added + 1;
   end loop;
 
-  -- Make sure everyone on the list hears about it, even if only stores were added
-  -- (store/item triggers already ping; this covers the "nothing changed" case harmlessly skipped).
+  begin
+    perform realtime.send(jsonb_build_object('table', 'sl_items', 'op', 'TEMPLATE'), 'changed', 'board:' || r.board_id::text, false);
+  exception when others then
+    null;
+  end;
+
   return public.sl_snapshot(r.board_id, r.store_id, r.scope)
-         || jsonb_build_object('applied_items', v_added, 'applied_stores', v_new_stores);
+         || jsonb_build_object('applied_items', v_added + v_restored, 'applied_store_id', v_store_id);
 end
 $$;
 
-revoke all on function public.sl_purge_old_checked(uuid), public.sl_clean_template_payload(jsonb) from public, anon, authenticated;
-revoke all on function public.sl_create_template(text, jsonb), public.sl_get_template(text), public.sl_apply_template(text, text) from public;
-grant execute on function public.sl_create_template(text, jsonb), public.sl_get_template(text), public.sl_apply_template(text, text) to anon, authenticated;
+revoke all on function public.sl_purge_old_checked(uuid), public.sl_clean_template_items(jsonb) from public, anon, authenticated;
+revoke all on function public.sl_create_template(text, jsonb), public.sl_get_template(text),
+  public.sl_apply_template_to_store(text, uuid, text) from public;
+grant execute on function public.sl_create_template(text, jsonb), public.sl_get_template(text),
+  public.sl_apply_template_to_store(text, uuid, text) to anon, authenticated;

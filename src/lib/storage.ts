@@ -134,7 +134,6 @@ export function saveVoiceDraft(key: string, lines: string[]): void {
 export interface SavedTemplate {
   token: string;
   name: string;
-  stores: number;
   items: number;
   savedAt: number;
 }

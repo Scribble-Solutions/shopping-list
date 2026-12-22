@@ -271,3 +271,7 @@ h2 { font-size: 1.2rem; margin: 0 0 10px; }
 .qr-svg { width: min(78vw, 340px); }
 .qr-svg svg { width: 100%; height: auto; display: block; shape-rendering: crispEdges; }
 .qr-url { text-align: center; font-size: 0.8rem; color: var(--muted); overflow-wrap: anywhere; margin: 0; }
+
+.pick-button { width: 100%; text-align: left; font: inherit; cursor: pointer; }
+.btn-chip-selected { outline: 3px solid var(--primary-dark, #1d4ed8); }
+.template-preview { max-height: 30vh; overflow-y: auto; margin: 8px 0; }

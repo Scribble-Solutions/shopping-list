@@ -28,16 +28,12 @@ export interface Snapshot {
   applied_stores?: number;
 }
 
-export interface TemplateStore {
-  name: string;
-  items: string[];
-}
-
 export interface Template {
   id: string;
   share_token: string;
   name: string;
-  payload: { stores: TemplateStore[] };
+  /** Store-independent flat list of item names. */
+  items: string[];
   created_at: string;
 }
 
@@ -65,11 +61,11 @@ export const api = {
     rpc<Snapshot>("sl_move_item", { p_token: token, p_item_id: itemId, p_to_store_id: toStoreId }),
   clearChecked: (token: string, storeId: string) =>
     rpc<Snapshot>("sl_clear_checked", { p_token: token, p_store_id: storeId }),
-  createTemplate: (name: string, payload: { stores: TemplateStore[] }) =>
-    rpc<Template>("sl_create_template", { p_name: name, p_payload: payload }),
+  createTemplate: (name: string, items: string[]) =>
+    rpc<Template>("sl_create_template", { p_name: name, p_items: items }),
   getTemplate: (token: string) => rpc<Template>("sl_get_template", { p_token: token }),
-  applyTemplate: (boardToken: string, templateToken: string) =>
-    rpc<Snapshot>("sl_apply_template", { p_board_token: boardToken, p_template_token: templateToken }),
+  applyTemplateToStore: (token: string, storeId: string | null, templateToken: string) =>
+    rpc<Snapshot>("sl_apply_template_to_store", { p_token: token, p_store_id: storeId, p_template_token: templateToken }),
 };
 
 export function friendlyError(e: unknown): string {
@@ -78,6 +74,7 @@ export function friendlyError(e: unknown): string {
   if (msg.includes("TEMPLATE_NOT_FOUND")) return "This template link was not found.";
   if (msg.includes("TEMPLATE_EMPTY")) return "There is nothing to save in this template yet.";
   if (msg.includes("NOT_CONFIGURED")) return "The list service is not set up yet.";
+  if (msg.includes("STORE_NOT_FOUND")) return "That store was not found. It may have been deleted.";
   if (msg.includes("NOT_ALLOWED")) return "This link does not allow that change.";
   if (/fetch|network|Failed to fetch/i.test(msg)) return "No connection. Please check your internet and try again.";
   return "Something went wrong. Please try again.";
