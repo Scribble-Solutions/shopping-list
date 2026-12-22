@@ -66,9 +66,13 @@ export function resolveNotes(token: string, t: Template): { notes: string; serve
   return { notes: t.notes ?? "", serverSupports };
 }
 
-export async function saveTemplateNotes(token: string, notes: string): Promise<{ notes: string; synced: boolean }> {
+export async function saveTemplateNotes(
+  token: string,
+  notes: string,
+  serverSupports?: boolean,
+): Promise<{ notes: string; synced: boolean }> {
   const n = cleanNotes(notes);
-  if (!notesRpcKnownMissing()) {
+  if (serverSupports ?? !notesRpcKnownMissing()) {
     try {
       const r = await api.updateTemplateNotes(token, n);
       setNotesRpcMissing(false);
@@ -168,31 +172,20 @@ export function SaveTemplateModal({
     try {
       const noteText = cleanNotes(notes);
       let t: Template;
-      if (noteText && notesRpcKnownMissing()) {
-        t = await api.createTemplate(n, items);
-      } else {
-        try {
-          t = await api.createTemplate(n, items, noteText);
-          if (noteText) setNotesRpcMissing(false);
-        } catch (err) {
-          // Database without template notes yet: save without notes, keep notes on this phone.
-          if (!noteText || !isMissingFunctionError(err)) throw err;
-          setNotesRpcMissing(true);
-          t = await api.createTemplate(n, items);
-        }
-      }
+      // Always create with the 2-argument call: the response tells us whether the
+      // database supports notes yet (a "notes" field), without a failing request.
+      t = await api.createTemplate(n, items);
       const list = templateItems(t);
       rememberTemplate({ token: t.share_token, name: t.name, items: list.length });
       if (noteText) {
-        if (typeof t.notes === "string" && t.notes === noteText) {
-          saveLocalNotes(t.share_token, noteText, false);
-        } else if (typeof t.notes === "string") {
-          // Server supports notes but did not store them on create: update them.
-          const r = await saveTemplateNotes(t.share_token, noteText);
+        if (typeof t.notes === "string") {
+          setNotesRpcMissing(false);
+          const r = await saveTemplateNotes(t.share_token, noteText, true);
           setNotesLocalOnly(!r.synced);
           t = { ...t, notes: noteText };
         } else {
           saveLocalNotes(t.share_token, noteText, true);
+          setNotesRpcMissing(true);
           setNotesLocalOnly(true);
           t = { ...t, notes: noteText };
         }
@@ -501,6 +494,7 @@ export function TemplateView({ token, header }: { token: string; header: React.R
         const rn = resolveNotes(t.share_token, t);
         setNotes(rn.notes);
         setNotesSupported(rn.serverSupports);
+        setNotesRpcMissing(!rn.serverSupports);
         setNotesLocalOnly(!rn.serverSupports && Boolean(rn.notes));
         void syncPendingNotes(t.share_token, rn.serverSupports).then(() => {
           if (alive && rn.serverSupports) setNotesLocalOnly(false);
@@ -882,7 +876,18 @@ function NotesModal({
     setBusy(true);
     setError("");
     try {
-      const r = await saveTemplateNotes(token, value);
+      let supports: boolean | undefined;
+      if (notesRpcKnownMissing()) {
+        // Recheck cheaply: sl_get_template includes "notes" once the migration is installed.
+        try {
+          const cur = await api.getTemplate(token);
+          supports = typeof cur.notes === "string";
+          setNotesRpcMissing(!supports);
+        } catch {
+          supports = false;
+        }
+      }
+      const r = await saveTemplateNotes(token, value, supports);
       onSaved(r.notes, r.synced);
       onClose();
     } catch (err) {
