@@ -866,7 +866,7 @@ function StoreScreen({
       {done.length > 0 && (
         <section className="card crossed-card">
           <h2 className="section-title">Crossed Off ({done.length})</h2>
-          <p className="hint">Tap an item to put it back on the list.</p>
+          <p className="hint">Tap the circle to put an item back on the list.</p>
           <ul className="items">{done.map(renderItem)}</ul>
           <button type="button" className="btn btn-secondary clear-btn" onClick={() => setClearing(true)}>
             Clear Crossed Off ({done.length})
