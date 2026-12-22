@@ -1,23 +1,55 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
-import type { FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { FormEvent, ReactNode } from "react";
 import "./App.css";
 import { api, friendlyError } from "./lib/api";
 import type { Item, Snapshot, Store } from "./lib/api";
 import { isConfigured, supabase } from "./lib/supabase";
 import { boardLink, shareLink, storeLink } from "./lib/share";
-import { parseItems } from "./lib/voiceParser";
-import { getSpeechRecognition } from "./lib/speech";
+import { parseItems, splitVoiceLines } from "./lib/voiceParser";
+import { getSpeechRecognition, isIOS, joinResults } from "./lib/speech";
 import type { SpeechRecognitionLike } from "./lib/speech";
-import { forgetList, loadRecent, loadTextSize, rememberList, saveTextSize } from "./lib/storage";
-import type { RecentList, TextSize } from "./lib/storage";
+import {
+  forgetList,
+  loadActive,
+  loadRecent,
+  loadTextSize,
+  loadVoiceDraft,
+  nextTextSize,
+  rememberList,
+  renameRecent,
+  saveActive,
+  saveTextSize,
+  saveVoiceDraft,
+  textSizeLabel,
+} from "./lib/storage";
+import type { ActiveList, RecentList, TextSize } from "./lib/storage";
 
-type Route = { kind: "home" } | { kind: "board" | "store"; token: string } | { kind: "unknown" };
+/* ---------------- Routing ----------------
+   #/                          Home hub (My Lists + Stores cards)
+   #/lists                     My Lists picker
+   #/b/<boardToken>            Stores screen for a list
+   #/b/<boardToken>/s/<storeId>  One store's items (inside the full list)
+   #/s/<storeToken>            Shared single-store link
+------------------------------------------ */
+
+type Route =
+  | { kind: "home" }
+  | { kind: "lists" }
+  | { kind: "board"; token: string; storeId?: string }
+  | { kind: "store"; token: string }
+  | { kind: "unknown" };
+
+const TOKEN = "([A-Za-z0-9_-]{16,64})";
 
 function parseHash(): Route {
   const h = window.location.hash.replace(/^#/, "");
-  const m = h.match(/^\/(b|s)\/([A-Za-z0-9_-]{16,64})\/?$/);
-  if (m) return { kind: m[1] === "b" ? "board" : "store", token: m[2] };
+  let m = h.match(new RegExp("^/b/" + TOKEN + "/s/([A-Za-z0-9-]{8,64})/?$"));
+  if (m) return { kind: "board", token: m[1], storeId: m[2] };
+  m = h.match(new RegExp("^/b/" + TOKEN + "/?$"));
+  if (m) return { kind: "board", token: m[1] };
+  m = h.match(new RegExp("^/s/" + TOKEN + "/?$"));
+  if (m) return { kind: "store", token: m[1] };
+  if (h === "/lists" || h === "/lists/") return { kind: "lists" };
   if (h === "" || h === "/") return { kind: "home" };
   return { kind: "unknown" };
 }
@@ -25,38 +57,48 @@ function parseHash(): Route {
 function useRoute(): Route {
   const [route, setRoute] = useState<Route>(parseHash);
   useEffect(() => {
-    const on = () => setRoute(parseHash());
+    const on = () => {
+      setRoute(parseHash());
+      window.scrollTo(0, 0);
+    };
     window.addEventListener("hashchange", on);
     return () => window.removeEventListener("hashchange", on);
   }, []);
   return route;
 }
 
+function go(hash: string) {
+  window.location.hash = hash;
+}
+
+function listHash(a: ActiveList): string {
+  return (a.kind === "board" ? "#/b/" : "#/s/") + a.token;
+}
+
 const STARTER_STORES = ["Costco", "Maxi", "IGA", "Pharmacy"];
+
+function itemsLeftLabel(n: number): string {
+  return n === 0 ? "Nothing left to buy" : n === 1 ? "1 item left" : n + " items left";
+}
 
 /* ---------------- Header ---------------- */
 
-function TextSizeControl({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => void }) {
-  const opts: { v: TextSize; label: string }[] = [
-    { v: "normal", label: "Normal" },
-    { v: "large", label: "Large" },
-    { v: "xl", label: "Extra Large" },
-  ];
+function TextSizeButton({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => void }) {
+  const next = nextTextSize(size);
   return (
-    <div className="textsize" role="group" aria-label="Text size">
-      <span className="textsize-label">Text Size:</span>
-      {opts.map((o) => (
-        <button
-          key={o.v}
-          type="button"
-          className={"btn btn-size" + (size === o.v ? " is-active" : "")}
-          aria-pressed={size === o.v}
-          onClick={() => setSize(o.v)}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
+    <button
+      type="button"
+      className="btn btn-textsize"
+      onClick={() => setSize(next)}
+      aria-label={"Text size: " + textSizeLabel(size) + ". Tap to change to " + textSizeLabel(next) + "."}
+    >
+      <span aria-hidden="true" className="textsize-icon">
+        A
+      </span>
+      <span>
+        Text Size: <strong>{textSizeLabel(size)}</strong>
+      </span>
+    </button>
   );
 }
 
@@ -64,12 +106,10 @@ function Header({
   size,
   setSize,
   status,
-  showHome,
 }: {
   size: TextSize;
   setSize: (s: TextSize) => void;
   status?: "live" | "connecting" | "offline";
-  showHome?: boolean;
 }) {
   return (
     <header className="header">
@@ -83,13 +123,8 @@ function Header({
             {status === "live" ? "Live" : status === "connecting" ? "Connecting…" : "Offline"}
           </span>
         )}
-        {showHome && (
-          <a className="btn btn-secondary" href="#/">
-            My Lists
-          </a>
-        )}
+        <TextSizeButton size={size} setSize={setSize} />
       </div>
-      <TextSizeControl size={size} setSize={setSize} />
     </header>
   );
 }
@@ -104,189 +139,6 @@ function Banner({ message, onClose }: { message: string; onClose: () => void }) 
   return (
     <div className="banner" role="status">
       {message}
-    </div>
-  );
-}
-
-/* ---------------- Home ---------------- */
-
-function Home({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => void }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [recent, setRecent] = useState<RecentList[]>(loadRecent);
-
-  async function create() {
-    setBusy(true);
-    setError("");
-    try {
-      const snap = await api.createBoard([]);
-      if (snap.board_token) {
-        rememberList({ token: snap.board_token, kind: "board", label: "Shopping List" });
-        window.location.hash = "#/b/" + snap.board_token;
-      }
-    } catch (e) {
-      setError(friendlyError(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <>
-      <Header size={size} setSize={setSize} />
-      <main className="page">
-        <section className="card hero">
-          <h1>Shared Shopping Lists</h1>
-          <p className="lead">
-            Make a list, add a heading for each store, and share it with family or friends. Everyone sees changes
-            right away. No sign-up needed.
-          </p>
-          <button type="button" className="btn btn-primary btn-huge" onClick={create} disabled={busy || !isConfigured}>
-            {busy ? "Creating…" : "＋ Create New Shopping List"}
-          </button>
-          {!isConfigured && <p className="error">The list service is not set up yet.</p>}
-          {error && <p className="error">{error}</p>}
-        </section>
-
-        <section className="card">
-          <h2>Recent Lists</h2>
-          {recent.length === 0 ? (
-            <p>Lists you open on this phone or computer will appear here.</p>
-          ) : (
-            <ul className="recent">
-              {recent.map((r) => (
-                <li key={r.token} className="recent-row">
-                  <a className="btn btn-recent" href={(r.kind === "board" ? "#/b/" : "#/s/") + r.token}>
-                    <span className="recent-label">{r.label}</span>
-                    <span className="recent-kind">{r.kind === "board" ? "All stores" : "One store"}</span>
-                  </a>
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={() => {
-                      forgetList(r.token);
-                      setRecent(loadRecent());
-                    }}
-                  >
-                    Forget
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-      </main>
-    </>
-  );
-}
-
-/* ---------------- Add item box with Speak ---------------- */
-
-function AddItemBox({ storeName, onAdd }: { storeName: string; onAdd: (names: string[]) => Promise<void> }) {
-  const [text, setText] = useState("");
-  const [listening, setListening] = useState(false);
-  const [heard, setHeard] = useState("");
-  const [voiceMsg, setVoiceMsg] = useState("");
-  const recRef = useRef<SpeechRecognitionLike | null>(null);
-  const finalRef = useRef("");
-  const supported = useMemo(() => getSpeechRecognition() !== null, []);
-
-  async function submit(e?: FormEvent) {
-    e?.preventDefault();
-    const names = parseItems(text);
-    if (names.length === 0) return;
-    setText("");
-    await onAdd(names);
-  }
-
-  function stopListening() {
-    recRef.current?.stop();
-  }
-
-  function startListening() {
-    const Ctor = getSpeechRecognition();
-    if (!Ctor) {
-      setVoiceMsg("Voice input is not available in this browser. Please type the item instead.");
-      return;
-    }
-    setVoiceMsg("");
-    setHeard("");
-    finalRef.current = "";
-    const rec = new Ctor();
-    rec.lang = navigator.language || "en-US";
-    rec.continuous = true;
-    rec.interimResults = true;
-    rec.onresult = (e) => {
-      let interim = "";
-      for (let i = e.resultIndex; i < e.results.length; i++) {
-        const r = e.results[i];
-        if (r.isFinal) finalRef.current += " " + r[0].transcript;
-        else interim += r[0].transcript;
-      }
-      setHeard((finalRef.current + " " + interim).trim());
-    };
-    rec.onerror = (e) => {
-      if (e.error === "not-allowed" || e.error === "service-not-allowed")
-        setVoiceMsg("Microphone access was not allowed. Please allow the microphone, or type the item.");
-      else if (e.error === "no-speech") setVoiceMsg("I did not hear anything. Tap Speak to try again.");
-      else if (e.error !== "aborted") setVoiceMsg("Voice input had a problem. Please try again or type the item.");
-    };
-    rec.onend = () => {
-      setListening(false);
-      recRef.current = null;
-      const names = parseItems(finalRef.current);
-      finalRef.current = "";
-      setHeard("");
-      if (names.length > 0) void onAdd(names);
-    };
-    recRef.current = rec;
-    try {
-      rec.start();
-      setListening(true);
-    } catch {
-      setVoiceMsg("Could not start voice input. Please type the item.");
-    }
-  }
-
-  useEffect(() => () => recRef.current?.abort(), []);
-
-  return (
-    <div className="addbox">
-      <form className="addrow" onSubmit={submit}>
-        <label className="sr-only" htmlFor={"add-" + storeName}>
-          Add an item to {storeName}
-        </label>
-        <input
-          id={"add-" + storeName}
-          className="input"
-          type="text"
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          placeholder="Type an item, e.g. Milk"
-          autoComplete="off"
-          enterKeyHint="done"
-        />
-        <button type="submit" className="btn btn-primary" disabled={!text.trim()}>
-          Add
-        </button>
-        {!listening ? (
-          <button type="button" className="btn btn-speak" onClick={startListening} disabled={!supported}>
-            🎤 Speak
-          </button>
-        ) : (
-          <button type="button" className="btn btn-stop" onClick={stopListening}>
-            ■ Stop
-          </button>
-        )}
-      </form>
-      {listening && (
-        <div className="listening" role="status">
-          <span className="pulse" aria-hidden="true" /> Listening… speak items now
-          {heard && <div className="heard">“{heard}”</div>}
-        </div>
-      )}
-      {!supported && <p className="hint">Voice input is not supported in this browser. You can type items instead.</p>}
-      {voiceMsg && <p className="hint">{voiceMsg}</p>}
     </div>
   );
 }
@@ -309,109 +161,990 @@ function Modal({ title, children, onClose }: { title: string; children: ReactNod
   );
 }
 
-/* ---------------- Store card ---------------- */
+/* ---------------- Home hub ---------------- */
 
-interface StoreCardProps {
-  store: Store;
-  items: Item[];
-  isBoard: boolean;
-  onAdd: (names: string[]) => Promise<void>;
-  onToggle: (item: Item) => void;
-  onMove: (item: Item) => void;
-  onDeleteItem: (item: Item) => void;
-  onShare: () => void;
-  onRename: () => void;
-  onDeleteStore: () => void;
-  onClearChecked: () => void;
+function Home({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => void }) {
+  const [recent] = useState<RecentList[]>(loadRecent);
+  const [active] = useState<ActiveList | null>(loadActive);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const activeEntry = active ? recent.find((r) => r.token === active.token) : undefined;
+  const activeLabel = activeEntry?.label;
+
+  async function create() {
+    setBusy(true);
+    setError("");
+    try {
+      const snap = await api.createBoard([]);
+      if (snap.board_token) {
+        rememberList({ token: snap.board_token, kind: "board", label: "Shopping List", boardId: snap.board_id });
+        saveActive({ token: snap.board_token, kind: "board" });
+        go("#/b/" + snap.board_token);
+      }
+    } catch (e) {
+      setError(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <Header size={size} setSize={setSize} />
+      <main className="page">
+        <button type="button" className="hub-card" onClick={() => go("#/lists")}>
+          <span className="hub-title">📋 My Lists</span>
+          <span className="hub-sub">
+            {recent.length === 0
+              ? "Start your first list"
+              : recent.length === 1
+                ? "1 saved list"
+                : recent.length + " saved lists"}
+          </span>
+          <span className="hub-arrow" aria-hidden="true">
+            ›
+          </span>
+        </button>
+
+        {active ? (
+          <button type="button" className="hub-card hub-card-stores" onClick={() => go(listHash(active))}>
+            <span className="hub-title">🏬 Stores</span>
+            <span className="hub-sub">{activeLabel ? "Open: " + activeLabel : "Open your current list"}</span>
+            <span className="hub-arrow" aria-hidden="true">
+              ›
+            </span>
+          </button>
+        ) : (
+          <section className="hub-card hub-card-stores hub-static">
+            <span className="hub-title">🏬 Stores</span>
+            <span className="hub-sub">
+              {recent.length === 0 ? "Create a list to add stores." : "Pick a list in My Lists to see its stores."}
+            </span>
+            {recent.length === 0 ? (
+              <button type="button" className="btn btn-primary btn-big" onClick={create} disabled={busy || !isConfigured}>
+                {busy ? "Creating…" : "＋ Create New List"}
+              </button>
+            ) : (
+              <button type="button" className="btn btn-primary btn-big" onClick={() => go("#/lists")}>
+                Choose a List
+              </button>
+            )}
+          </section>
+        )}
+        {!isConfigured && <p className="error">The list service is not set up yet.</p>}
+        {error && <p className="error">{error}</p>}
+      </main>
+    </>
+  );
 }
 
-function StoreCard(p: StoreCardProps) {
-  const open = p.items.filter((i) => !i.checked);
-  const done = p.items.filter((i) => i.checked);
-  const sorted = [...open, ...done];
+/* ---------------- My Lists ---------------- */
+
+function MyLists({ size, setSize }: { size: TextSize; setSize: (s: TextSize) => void }) {
+  const [recent, setRecent] = useState<RecentList[]>(loadRecent);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [renaming, setRenaming] = useState<RecentList | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [removing, setRemoving] = useState<RecentList | null>(null);
+  const [editing, setEditing] = useState(false);
+
+  async function create() {
+    setBusy(true);
+    setError("");
+    try {
+      const snap = await api.createBoard([]);
+      if (snap.board_token) {
+        rememberList({ token: snap.board_token, kind: "board", label: "Shopping List", boardId: snap.board_id });
+        saveActive({ token: snap.board_token, kind: "board" });
+        go("#/b/" + snap.board_token);
+      }
+    } catch (e) {
+      setError(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
-    <section className="card store" aria-labelledby={"store-" + p.store.id}>
-      <div className="store-head">
-        <h2 id={"store-" + p.store.id} className="store-name">
-          {p.store.name}
-        </h2>
-        <span className="count">
-          {open.length} to buy
-        </span>
-      </div>
-      <div className="store-actions">
-        <button type="button" className="btn btn-share" onClick={p.onShare}>
-          ↗ Share This Store
+    <>
+      <Header size={size} setSize={setSize} />
+      <main className="page">
+        <a className="btn btn-back" href="#/">
+          ← Back to Home
+        </a>
+        <div className="title-row">
+          <h1>My Lists</h1>
+          {recent.length > 0 && (
+            <button type="button" className="btn btn-quiet" onClick={() => setEditing((v) => !v)} aria-pressed={editing}>
+              {editing ? "Done Editing" : "Edit Lists"}
+            </button>
+          )}
+        </div>
+
+        <button type="button" className="btn btn-primary btn-big btn-block-top" onClick={create} disabled={busy || !isConfigured}>
+          {busy ? "Creating…" : "＋ Create New List"}
         </button>
-        {p.isBoard && (
-          <>
-            <button type="button" className="btn btn-secondary" onClick={p.onRename}>
-              Rename Store
-            </button>
-            <button type="button" className="btn btn-danger-outline" onClick={p.onDeleteStore}>
-              Delete Store
-            </button>
-          </>
-        )}
-      </div>
+        {error && <p className="error">{error}</p>}
 
-      <AddItemBox storeName={p.store.name} onAdd={p.onAdd} />
-
-      {sorted.length === 0 ? (
-        <p className="empty">Nothing on this list yet. Add an item above.</p>
-      ) : (
-        <ul className="items">
-          {sorted.map((item) => (
-            <li key={item.id} className={"item" + (item.checked ? " is-checked" : "")}>
-              <button
-                type="button"
-                className="item-toggle"
-                aria-pressed={item.checked}
-                aria-label={(item.checked ? "Uncheck " : "Cross off ") + item.name}
-                onClick={() => p.onToggle(item)}
-              >
-                <span className="checkbox" aria-hidden="true">
-                  {item.checked ? "✓" : ""}
-                </span>
-                <span className="item-name">{item.name}</span>
-              </button>
-              <div className="item-buttons">
-                {!item.checked && (
-                  <button type="button" className="btn btn-move" onClick={() => p.onMove(item)}>
-                    Move
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  aria-label={"Remove " + item.name}
-                  onClick={() => p.onDeleteItem(item)}
+        {recent.length === 0 ? (
+          <p className="empty">No lists yet. Tap “Create New List” to start one.</p>
+        ) : (
+          <ul className="card-list">
+            {recent.map((r) => (
+              <li key={r.token} className="list-card-row">
+                <a
+                  className="pick-card"
+                  href={listHash(r)}
+                  onClick={() => saveActive({ token: r.token, kind: r.kind })}
                 >
-                  Remove
-                </button>
-              </div>
-            </li>
-          ))}
-        </ul>
+                  <span className="pick-title">{r.label}</span>
+                  <span className="pick-sub">{r.kind === "board" ? "All stores" : "One store"}</span>
+                  <span className="hub-arrow" aria-hidden="true">
+                    ›
+                  </span>
+                </a>
+                {editing && (
+                  <div className="row-actions">
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => {
+                        setRenaming(r);
+                        setRenameValue(r.label);
+                      }}
+                    >
+                      Rename
+                    </button>
+                    <button type="button" className="btn btn-danger-outline" onClick={() => setRemoving(r)}>
+                      Remove
+                    </button>
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </main>
+
+      {renaming && (
+        <Modal title="Rename list" onClose={() => setRenaming(null)}>
+          <p className="hint">This only changes the name on this phone.</p>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              renameRecent(renaming.token, renameValue.trim() || renaming.label);
+              setRecent(loadRecent());
+              setRenaming(null);
+            }}
+          >
+            <input
+              className="input input-block"
+              value={renameValue}
+              onChange={(e) => setRenameValue(e.target.value)}
+              aria-label="List name"
+              autoFocus
+            />
+            <div className="modal-actions">
+              <button type="submit" className="btn btn-primary">
+                Save Name
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={() => setRenaming(null)}>
+                Cancel
+              </button>
+            </div>
+          </form>
+        </Modal>
       )}
 
-      {done.length > 0 && (
-        <button type="button" className="btn btn-secondary clear-btn" onClick={p.onClearChecked}>
-          Clear Crossed Off ({done.length})
+      {removing && (
+        <Modal title="Remove from My Lists?" onClose={() => setRemoving(null)}>
+          <p>This only removes “{removing.label}” from this phone. The list itself is not deleted, and its share link still works.</p>
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => {
+                forgetList(removing.token);
+                setRecent(loadRecent());
+                setRemoving(null);
+              }}
+            >
+              Yes, Remove
+            </button>
+            <button type="button" className="btn btn-secondary" onClick={() => setRemoving(null)}>
+              Cancel
+            </button>
+          </div>
+        </Modal>
+      )}
+    </>
+  );
+}
+
+/* ---------------- Voice panel ---------------- */
+
+function VoicePanel({
+  storeId,
+  storeName,
+  onAdd,
+  onClose,
+}: {
+  storeId: string;
+  storeName: string;
+  onAdd: (names: string[]) => Promise<void>;
+  onClose: () => void;
+}) {
+  const supported = getSpeechRecognition() !== null;
+  const [listening, setListening] = useState(false);
+  const [lines, setLines] = useState<string[]>(() => loadVoiceDraft(storeId));
+  const [current, setCurrent] = useState("");
+  const [msg, setMsg] = useState(supported ? "" : "Voice input is not available in this browser. Please type your items instead.");
+  const [saving, setSaving] = useState(false);
+
+  const wantListen = useRef(false);
+  const recRef = useRef<SpeechRecognitionLike | null>(null);
+  const priorLines = useRef<string[]>([]); // finished lines from earlier recognition sessions
+  const baseText = useRef(""); // unfinished text carried over from an earlier session
+  const sessionFinal = useRef(""); // final text of the current recognition session
+  const skipDone = useRef(0); // finished lines already moved into lines
+  const restarts = useRef(0);
+  const startedAt = useRef(0);
+  const linesRef = useRef(lines);
+  linesRef.current = lines;
+  const currentRef = useRef(current);
+  currentRef.current = current;
+
+  const persist = (l: string[]) => saveVoiceDraft(storeId, l);
+
+  const addLines = (add: string[]) => {
+    if (add.length === 0) return;
+    setLines((prev) => {
+      const next = [...prev, ...add];
+      persist(next);
+      return next;
+    });
+  };
+
+  /** Recompute from the whole transcript (derived, never appended), so repeats cannot duplicate lines. */
+  const recompute = (interim: string) => {
+    const full = [baseText.current, sessionFinal.current, interim].filter(Boolean).join(" ");
+    const { done, current: cur } = splitVoiceLines(full);
+    const allDone = [...priorLines.current, ...done];
+    if (allDone.length > skipDone.current) {
+      addLines(allDone.slice(skipDone.current));
+      skipDone.current = allDone.length;
+    }
+    setCurrent(cur);
+  };
+
+  const commitCurrent = () => {
+    const cur = currentRef.current.trim();
+    if (!cur) return;
+    addLines([cur]);
+    setCurrent("");
+    priorLines.current = [];
+    skipDone.current = 0;
+    baseText.current = "";
+    sessionFinal.current = "";
+    if (recRef.current) {
+      try {
+        recRef.current.stop(); // onend restarts if still listening
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  const startSession = useCallback(() => {
+    const Ctor = getSpeechRecognition();
+    if (!Ctor || !wantListen.current) return;
+    const rec = new Ctor();
+    rec.lang = navigator.language || "en-CA";
+    rec.continuous = true;
+    rec.interimResults = true;
+    sessionFinal.current = "";
+    startedAt.current = Date.now();
+    rec.onresult = (e) => {
+      const { finalText, interim } = joinResults(e.results);
+      sessionFinal.current = finalText;
+      restarts.current = 0;
+      recompute(interim);
+    };
+    rec.onerror = (e) => {
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+        wantListen.current = false;
+        setMsg("Microphone access was not allowed. Please allow the microphone, or type your items.");
+      } else if (e.error === "audio-capture") {
+        wantListen.current = false;
+        setMsg("No microphone was found. Please type your items.");
+      } else if (e.error !== "no-speech" && e.error !== "aborted") {
+        // network / other: let onend decide whether to restart
+      }
+    };
+    rec.onend = () => {
+      recRef.current = null;
+      recompute("");
+      const full = [baseText.current, sessionFinal.current].filter(Boolean).join(" ");
+      const { done, current: cur } = splitVoiceLines(full);
+      priorLines.current = [...priorLines.current, ...done];
+      baseText.current = cur;
+      sessionFinal.current = "";
+      if (wantListen.current) {
+        // Safari often stops by itself after a pause; restart while the user still wants to listen.
+        const ranBriefly = Date.now() - startedAt.current < 800;
+        restarts.current = ranBriefly ? restarts.current + 1 : 0;
+        if (restarts.current > 4) {
+          wantListen.current = false;
+          setListening(false);
+          setMsg("Voice input stopped. Tap Speak Items to continue.");
+          return;
+        }
+        window.setTimeout(() => startSession(), isIOS() ? 250 : 100);
+      } else {
+        setListening(false);
+      }
+    };
+    recRef.current = rec;
+    try {
+      rec.start();
+      setListening(true);
+    } catch {
+      // start() throws if called too quickly after a stop; retry once.
+      window.setTimeout(() => {
+        if (wantListen.current && recRef.current === rec) {
+          try {
+            rec.start();
+          } catch {
+            setListening(false);
+          }
+        }
+      }, 400);
+    }
+  }, []);
+
+  const startListening = () => {
+    if (!supported) return;
+    setMsg("");
+    wantListen.current = true;
+    restarts.current = 0;
+    startSession();
+  };
+
+  const stopListening = () => {
+    wantListen.current = false;
+    const rec = recRef.current;
+    if (rec) rec.stop();
+    else setListening(false);
+  };
+
+  useEffect(() => {
+    if (supported) startListening();
+    return () => {
+      wantListen.current = false;
+      recRef.current?.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // If the page is hidden (screen sleep), keep the unfinished line too.
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === "hidden") {
+        const cur = currentRef.current.trim();
+        if (cur) persist([...linesRef.current, cur]);
+      }
+    };
+    document.addEventListener("visibilitychange", onHide);
+    window.addEventListener("pagehide", onHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onHide);
+      window.removeEventListener("pagehide", onHide);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function removeLine(i: number) {
+    setLines((prev) => {
+      const next = prev.filter((_, j) => j !== i);
+      persist(next);
+      return next;
+    });
+  }
+
+  async function doneAndAdd() {
+    wantListen.current = false;
+    recRef.current?.stop();
+    const cur = currentRef.current.trim();
+    const all = cur ? [...linesRef.current, cur] : [...linesRef.current];
+    if (all.length === 0) {
+      persist([]);
+      onClose();
+      return;
+    }
+    setSaving(true);
+    try {
+      await onAdd(all);
+      persist([]);
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function cancel() {
+    wantListen.current = false;
+    recRef.current?.abort();
+    persist([]);
+    onClose();
+  }
+
+  const pendingCount = lines.length + (current.trim() ? 1 : 0);
+
+  return (
+    <section className="card voice-panel" aria-label="Speak items">
+      <h2>🎤 Speak Items for {storeName}</h2>
+      <p className="voice-instructions">Say an item, then say “next” for a new line. Tap Done when finished.</p>
+
+      {listening ? (
+        <div className="listening" role="status">
+          <span className="pulse" aria-hidden="true" /> Listening…
+        </div>
+      ) : (
+        supported && (
+          <button type="button" className="btn btn-speak btn-big" onClick={startListening}>
+            🎤 Speak Items
+          </button>
+        )
+      )}
+      {msg && <p className="hint">{msg}</p>}
+
+      <ol className="voice-lines" aria-live="polite">
+        {lines.map((l, i) => (
+          <li key={i} className="voice-line">
+            <span className="voice-num">{i + 1}.</span>
+            <span className="voice-text">{l}</span>
+            <button type="button" className="btn btn-remove-line" aria-label={"Remove line " + (i + 1) + ": " + l} onClick={() => removeLine(i)}>
+              × Remove
+            </button>
+          </li>
+        ))}
+        {(current || listening) && (
+          <li className="voice-line voice-current">
+            <span className="voice-num">{lines.length + 1}.</span>
+            <span className="voice-text">{current || <em>…</em>}</span>
+          </li>
+        )}
+      </ol>
+      {lines.length === 0 && !current && !listening && <p className="empty">No items heard yet.</p>}
+
+      {listening && current && (
+        <button type="button" className="btn btn-secondary" onClick={commitCurrent}>
+          ↧ Finish This Line
         </button>
       )}
+
+      <div className="voice-actions">
+        <button type="button" className="btn btn-primary btn-big" onClick={doneAndAdd} disabled={saving}>
+          {saving ? "Adding…" : "✓ Done & Add" + (pendingCount ? " (" + pendingCount + ")" : "")}
+        </button>
+        {listening && (
+          <button type="button" className="btn btn-stop" onClick={stopListening}>
+            ■ Stop Listening
+          </button>
+        )}
+        <button type="button" className="btn btn-secondary" onClick={cancel}>
+          Cancel
+        </button>
+      </div>
     </section>
   );
 }
 
-/* ---------------- List view (board or single store) ---------------- */
+/* ---------------- Store item screen ---------------- */
+
+function StoreScreen({
+  token,
+  store,
+  snap,
+  isBoard,
+  run,
+  setBanner,
+}: {
+  token: string;
+  store: Store;
+  snap: Snapshot;
+  isBoard: boolean;
+  run: (fn: () => Promise<Snapshot>) => Promise<Snapshot | null>;
+  setBanner: (s: string) => void;
+}) {
+  const [text, setText] = useState("");
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const [moveItem, setMoveItem] = useState<Item | null>(null);
+  const [addingStoreInMove, setAddingStoreInMove] = useState(false);
+  const [newStoreName, setNewStoreName] = useState("");
+  const [renaming, setRenaming] = useState(false);
+  const [renameValue, setRenameValue] = useState(store.name);
+  const [deleting, setDeleting] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState<Item | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const items = snap.items.filter((i) => i.store_id === store.id);
+  const open = items.filter((i) => !i.checked);
+  const done = items.filter((i) => i.checked);
+
+  async function addTyped(e?: FormEvent) {
+    e?.preventDefault();
+    const names = parseItems(text);
+    if (names.length === 0) return;
+    setText("");
+    await run(() => api.addItems(token, store.id, names));
+    inputRef.current?.focus();
+  }
+
+  async function share() {
+    if (!store.share_token) return;
+    const r = await shareLink(store.name + " shopping list", store.name + " shopping list", storeLink(store.share_token));
+    if (r === "copied") setBanner("Link copied! You can paste it into a message.");
+    else if (r === "failed") setBanner("Could not copy automatically. Link: " + storeLink(store.share_token));
+  }
+
+  const backHref = isBoard && snap.board_token ? "#/b/" + snap.board_token : "#/";
+
+  function renderItem(item: Item) {
+    return (
+      <li key={item.id} className={"item" + (item.checked ? " is-checked" : "")}>
+        <button
+          type="button"
+          className="item-toggle"
+          aria-pressed={item.checked}
+          aria-label={(item.checked ? "Uncross " : "Cross off ") + item.name}
+          onClick={() => void run(() => api.setChecked(token, item.id, !item.checked))}
+        >
+          <span className="checkbox" aria-hidden="true">
+            {item.checked ? "✓" : ""}
+          </span>
+          <span className="item-name">{item.name}</span>
+        </button>
+        <div className="item-buttons">
+          {!item.checked && (
+            <button
+              type="button"
+              className="btn btn-move"
+              onClick={() => {
+                setAddingStoreInMove(false);
+                setMoveItem(item);
+              }}
+            >
+              Move
+            </button>
+          )}
+          <button type="button" className="btn btn-secondary" aria-label={"Remove " + item.name} onClick={() => setConfirmRemove(item)}>
+            Remove
+          </button>
+        </div>
+      </li>
+    );
+  }
+
+  return (
+    <>
+      <a className="btn btn-back" href={backHref}>
+        {isBoard ? "← Back to Stores" : "← Home"}
+      </a>
+
+      <section className="store-title-row">
+        <h1 className="store-heading">{store.name}</h1>
+        <span className="count">{itemsLeftLabel(open.length)}</span>
+      </section>
+
+      <div className="store-top-actions">
+        <button type="button" className="btn btn-share" onClick={share}>
+          ↗ Share This Store
+        </button>
+        {isBoard && (
+          <button type="button" className="btn btn-quiet" onClick={() => setOptionsOpen((v) => !v)} aria-expanded={optionsOpen}>
+            {optionsOpen ? "Hide Store Options" : "⚙ Store Options"}
+          </button>
+        )}
+      </div>
+      {isBoard && optionsOpen && (
+        <div className="options-panel">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => {
+              setRenameValue(store.name);
+              setRenaming(true);
+            }}
+          >
+            Rename Store
+          </button>
+          <button type="button" className="btn btn-danger-outline" onClick={() => setDeleting(true)}>
+            Delete Store
+          </button>
+        </div>
+      )}
+
+      {!voiceOpen ? (
+        <section className="card add-card">
+          <form className="addrow" onSubmit={addTyped}>
+            <label className="add-label" htmlFor="add-item">
+              Add an item
+            </label>
+            <div className="addrow-line">
+              <input
+                id="add-item"
+                ref={inputRef}
+                className="input"
+                type="text"
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                placeholder="e.g. Milk"
+                autoComplete="off"
+                enterKeyHint="done"
+              />
+              <button type="submit" className="btn btn-primary" disabled={!text.trim()}>
+                Add
+              </button>
+            </div>
+          </form>
+          <button type="button" className="btn btn-speak btn-big" onClick={() => setVoiceOpen(true)}>
+            🎤 Speak Items
+          </button>
+        </section>
+      ) : (
+        <VoicePanel
+          storeId={store.id}
+          storeName={store.name}
+          onAdd={async (names) => {
+            await run(() => api.addItems(token, store.id, names));
+          }}
+          onClose={() => setVoiceOpen(false)}
+        />
+      )}
+
+      <section className="card">
+        <h2 className="section-title">To Buy ({open.length})</h2>
+        {open.length === 0 ? (
+          <p className="empty">{items.length === 0 ? "Nothing on this list yet. Add an item above." : "All items are crossed off."}</p>
+        ) : (
+          <ul className="items">{open.map(renderItem)}</ul>
+        )}
+      </section>
+
+      {done.length > 0 && (
+        <section className="card crossed-card">
+          <h2 className="section-title">Crossed Off ({done.length})</h2>
+          <p className="hint">Tap an item to put it back on the list.</p>
+          <ul className="items">{done.map(renderItem)}</ul>
+          <button type="button" className="btn btn-secondary clear-btn" onClick={() => setClearing(true)}>
+            Clear Crossed Off ({done.length})
+          </button>
+        </section>
+      )}
+
+      {moveItem && (
+        <Modal
+          title={"Move “" + moveItem.name + "” to which store?"}
+          onClose={() => {
+            setMoveItem(null);
+            setAddingStoreInMove(false);
+          }}
+        >
+          <p className="hint">Use this when the item was not found at this store.</p>
+          {!addingStoreInMove && (
+            <div className="modal-list">
+              {snap.stores
+                .filter((s) => s.id !== moveItem.store_id)
+                .map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className="btn btn-target"
+                    onClick={() => {
+                      const it = moveItem;
+                      setMoveItem(null);
+                      void run(() => api.moveItem(token, it.id, s.id)).then((r) => {
+                        if (r) setBanner("Moved “" + it.name + "” to " + s.name + ".");
+                      });
+                    }}
+                  >
+                    {s.name}
+                  </button>
+                ))}
+              <button
+                type="button"
+                className="btn btn-chip"
+                onClick={() => {
+                  setAddingStoreInMove(true);
+                  setNewStoreName("");
+                }}
+              >
+                ＋ New Store
+              </button>
+            </div>
+          )}
+          {addingStoreInMove && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const it = moveItem;
+                const name = newStoreName.trim();
+                if (!name) return;
+                setAddingStoreInMove(false);
+                setMoveItem(null);
+                void run(() => api.addStore(token, name)).then(async (added) => {
+                  if (added?.new_store_id) {
+                    const to = added.new_store_id;
+                    const r = await run(() => api.moveItem(token, it.id, to));
+                    if (r) setBanner("Moved “" + it.name + "” to " + name + ".");
+                  }
+                });
+              }}
+            >
+              <input
+                className="input input-block"
+                value={newStoreName}
+                onChange={(e) => setNewStoreName(e.target.value)}
+                aria-label="New store name"
+                placeholder="New store name"
+                autoFocus
+              />
+              <div className="modal-actions">
+                <button type="submit" className="btn btn-primary" disabled={!newStoreName.trim()}>
+                  Add Store & Move
+                </button>
+                <button type="button" className="btn btn-secondary" onClick={() => setAddingStoreInMove(false)}>
+                  Back
+                </button>
+              </div>
+            </form>
+          )}
+          <button
+            type="button"
+            className="btn btn-secondary btn-block"
+            onClick={() => {
+              setMoveItem(null);
+              setAddingStoreInMove(false);
+            }}
+          >
+            Cancel
+          </button>
+        </Modal>
+      )}
+
+      {confirmRemove && (
+        <Modal title={"Remove “" + confirmRemove.name + "”?"} onClose={() => setConfirmRemove(null)}>
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => {
+                const it = confirmRemove;
+                setConfirmRemove(null);
+                void run(() => api.deleteItem(token, it.id));
+              }}
+            >
+              Yes, Remove
+            </button>
+            <button type="button" className="btn btn-secondary" onClick={() => setConfirmRemove(null)}>
+              Cancel
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {renaming && (
+        <Modal title="Rename store" onClose={() => setRenaming(false)}>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setRenaming(false);
+              void run(() => api.renameStore(token, store.id, renameValue));
+            }}
+          >
+            <input className="input input-block" value={renameValue} onChange={(e) => setRenameValue(e.target.value)} aria-label="Store name" autoFocus />
+            <div className="modal-actions">
+              <button type="submit" className="btn btn-primary" disabled={!renameValue.trim()}>
+                Save Name
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={() => setRenaming(false)}>
+                Cancel
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {deleting && (
+        <Modal title={"Delete " + store.name + "?"} onClose={() => setDeleting(false)}>
+          <p>This removes the {store.name} store and all items in it, for everyone.</p>
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => {
+                setDeleting(false);
+                void run(() => api.deleteStore(token, store.id)).then(() => go(backHref));
+              }}
+            >
+              Yes, Delete Store
+            </button>
+            <button type="button" className="btn btn-secondary" onClick={() => setDeleting(false)}>
+              Cancel
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {clearing && (
+        <Modal title="Clear crossed off items?" onClose={() => setClearing(false)}>
+          <p>This removes the crossed off items from {store.name}, for everyone.</p>
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => {
+                setClearing(false);
+                void run(() => api.clearChecked(token, store.id));
+              }}
+            >
+              Yes, Clear Them
+            </button>
+            <button type="button" className="btn btn-secondary" onClick={() => setClearing(false)}>
+              Cancel
+            </button>
+          </div>
+        </Modal>
+      )}
+    </>
+  );
+}
+
+/* ---------------- Stores screen ---------------- */
+
+function StoresScreen({
+  token,
+  snap,
+  run,
+  setBanner,
+}: {
+  token: string;
+  snap: Snapshot;
+  run: (fn: () => Promise<Snapshot>) => Promise<Snapshot | null>;
+  setBanner: (s: string) => void;
+}) {
+  const [addOpen, setAddOpen] = useState(false);
+  const [customStore, setCustomStore] = useState("");
+  const boardToken = snap.board_token;
+
+  async function addStoreNamed(name: string) {
+    const n = name.trim();
+    if (!n) return;
+    await run(() => api.addStore(token, n));
+  }
+
+  async function shareAll() {
+    if (!boardToken) return;
+    const r = await shareLink("Shopping List – all stores", "Shared shopping list", boardLink(boardToken));
+    if (r === "copied") setBanner("Link copied! You can paste it into a message.");
+    else if (r === "failed") setBanner("Could not copy automatically. Link: " + boardLink(boardToken));
+  }
+
+  return (
+    <>
+      <div className="nav-row">
+        <a className="btn btn-back" href="#/lists">
+          ← My Lists
+        </a>
+        <button type="button" className="btn btn-share" onClick={shareAll}>
+          ↗ Share All Stores
+        </button>
+      </div>
+      <h1 className="screen-title">Stores</h1>
+      <p className="hint">Tap a store to see its shopping list.</p>
+
+      {snap.stores.length === 0 ? (
+        <p className="empty">No stores yet. Tap “＋ Add a Store” to add one.</p>
+      ) : (
+        <ul className="card-list">
+          {snap.stores.map((s) => {
+            const left = snap.items.filter((i) => i.store_id === s.id && !i.checked).length;
+            return (
+              <li key={s.id}>
+                <a className="pick-card store-card" href={"#/b/" + token + "/s/" + s.id}>
+                  <span className="pick-title">{s.name}</span>
+                  <span className={"pick-sub" + (left === 0 ? " muted" : "")}>{itemsLeftLabel(left)}</span>
+                  <span className="hub-arrow" aria-hidden="true">
+                    ›
+                  </span>
+                </a>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {!addOpen ? (
+        <button type="button" className="btn btn-add-store btn-big" onClick={() => setAddOpen(true)} aria-expanded={false}>
+          ＋ Add a Store
+        </button>
+      ) : (
+        <section className="card" aria-label="Add a store">
+          <h2>Add a Store</h2>
+          <div className="chips">
+            {STARTER_STORES.filter((n) => !snap.stores.some((s) => s.name.toLowerCase() === n.toLowerCase())).map((n) => (
+              <button key={n} type="button" className="btn btn-chip" onClick={() => void addStoreNamed(n)}>
+                ＋ {n}
+              </button>
+            ))}
+          </div>
+          <form
+            className="addrow-line"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void addStoreNamed(customStore).then(() => setCustomStore(""));
+            }}
+          >
+            <label className="sr-only" htmlFor="new-store">
+              New store name
+            </label>
+            <input
+              id="new-store"
+              className="input"
+              value={customStore}
+              onChange={(e) => setCustomStore(e.target.value)}
+              placeholder="Other store name"
+              autoComplete="off"
+              enterKeyHint="done"
+            />
+            <button type="submit" className="btn btn-primary" disabled={!customStore.trim()}>
+              Add Store
+            </button>
+          </form>
+          <button type="button" className="btn btn-secondary btn-block" onClick={() => setAddOpen(false)}>
+            Done Adding Stores
+          </button>
+        </section>
+      )}
+    </>
+  );
+}
+
+/* ---------------- List loader (board or single-store link) ---------------- */
 
 function ListView({
   token,
+  storeId,
   size,
   setSize,
 }: {
   token: string;
+  storeId?: string;
   size: TextSize;
   setSize: (s: TextSize) => void;
 }) {
@@ -420,14 +1153,6 @@ function ListView({
   const [error, setError] = useState("");
   const [status, setStatus] = useState<"live" | "connecting" | "offline">("connecting");
   const [banner, setBanner] = useState("");
-  const [moveItem, setMoveItem] = useState<Item | null>(null);
-  const [addingStoreInMove, setAddingStoreInMove] = useState(false);
-  const [newStoreName, setNewStoreName] = useState("");
-  const [renameStore, setRenameStore] = useState<Store | null>(null);
-  const [renameValue, setRenameValue] = useState("");
-  const [deleteStore, setDeleteStore] = useState<Store | null>(null);
-  const [clearStore, setClearStore] = useState<Store | null>(null);
-  const [customStore, setCustomStore] = useState("");
   const refreshTimer = useRef<number | null>(null);
 
   const refresh = useCallback(async () => {
@@ -449,11 +1174,10 @@ function ListView({
 
   useEffect(() => {
     setLoading(true);
-    setSnap(null);
     void refresh();
   }, [refresh]);
 
-  // Remember this list for the "Recent Lists" section.
+  // Remember this list on this phone and make it the active list.
   useEffect(() => {
     if (!snap) return;
     if (snap.scope === "board") {
@@ -461,15 +1185,18 @@ function ListView({
       rememberList({
         token,
         kind: "board",
-        label: names.length ? "All stores: " + names.join(", ") : "Shopping List",
+        label: names.length ? "List: " + names.join(", ") : "Shopping List",
+        boardId: snap.board_id,
       });
+      saveActive({ token, kind: "board" });
     } else {
       const s = snap.stores.find((x) => x.id === snap.focus_store_id);
-      rememberList({ token, kind: "store", label: s ? s.name + " list" : "Store list" });
+      rememberList({ token, kind: "store", label: s ? s.name + " list" : "Store list", boardId: snap.board_id });
+      saveActive({ token, kind: "store" });
     }
   }, [snap, token]);
 
-  // Live updates via broadcast from database triggers + refresh on wake/focus + gentle polling.
+  // Live updates: database triggers broadcast "changed" on board:<board_id>.
   const boardId = snap?.board_id;
   useEffect(() => {
     if (!supabase || !boardId) return;
@@ -525,319 +1252,55 @@ function ListView({
     }
   }
 
-  async function doShare(title: string, url: string) {
-    const r = await shareLink(title, title + " – shared shopping list", url);
-    if (r === "copied") setBanner("Link copied! You can paste it into a message.");
-    else if (r === "failed") setBanner("Could not copy automatically. Link: " + url);
-  }
-
-  if (loading) {
-    return (
+  let body: ReactNode;
+  if (loading && !snap) {
+    body = <p className="lead">Loading your list…</p>;
+  } else if (!snap) {
+    body = (
+      <section className="card">
+        <h1>List not available</h1>
+        <p className="error">{error || "This list could not be loaded."}</p>
+        <a className="btn btn-primary" href="#/">
+          Go to Home
+        </a>
+      </section>
+    );
+  } else if (snap.scope === "store") {
+    const store = snap.stores.find((s) => s.id === snap.focus_store_id);
+    body = store ? (
+      <StoreScreen token={token} store={store} snap={snap} isBoard={false} run={run} setBanner={setBanner} />
+    ) : (
+      <p className="error">This store is no longer available.</p>
+    );
+  } else if (storeId) {
+    const store = snap.stores.find((s) => s.id === storeId);
+    body = store ? (
+      <StoreScreen token={token} store={store} snap={snap} isBoard={true} run={run} setBanner={setBanner} />
+    ) : (
       <>
-        <Header size={size} setSize={setSize} showHome />
-        <main className="page">
-          <p className="lead">Loading your list…</p>
-        </main>
+        <p className="error">This store is no longer in this list.</p>
+        <a className="btn btn-back" href={"#/b/" + token}>
+          ← Back to Stores
+        </a>
       </>
     );
-  }
-
-  if (!snap) {
-    return (
-      <>
-        <Header size={size} setSize={setSize} showHome />
-        <main className="page">
-          <section className="card">
-            <h1>List not available</h1>
-            <p className="error">{error || "This list could not be loaded."}</p>
-            <a className="btn btn-primary" href="#/">
-              Go to My Lists
-            </a>
-          </section>
-        </main>
-      </>
-    );
-  }
-
-  const isBoard = snap.scope === "board";
-  const visibleStores = isBoard ? snap.stores : snap.stores.filter((s) => s.id === snap.focus_store_id);
-  const boardToken = snap.board_token;
-
-  async function addStoreNamed(name: string) {
-    const n = name.trim();
-    if (!n) return null;
-    return run(() => api.addStore(token, n));
+  } else {
+    body = <StoresScreen token={token} snap={snap} run={run} setBanner={setBanner} />;
   }
 
   return (
     <>
-      <Header size={size} setSize={setSize} status={status} showHome />
+      <Header size={size} setSize={setSize} status={snap ? status : undefined} />
       {banner && <Banner message={banner} onClose={() => setBanner("")} />}
       <main className="page">
-        {error && (
+        {error && snap && (
           <p className="error" role="alert">
             {error}
           </p>
         )}
-
-        <div className="top-actions">
-          {isBoard && boardToken ? (
-            <button
-              type="button"
-              className="btn btn-share btn-big"
-              onClick={() => doShare("Shopping List – all stores", boardLink(boardToken))}
-            >
-              ↗ Share All Stores
-            </button>
-          ) : (
-            <h1 className="page-title">{visibleStores[0]?.name ?? "Store"} list</h1>
-          )}
-        </div>
-        {!isBoard && visibleStores[0] && (
-          <p className="hint">You are viewing the {visibleStores[0].name} list. Changes show up live for everyone who has it.</p>
-        )}
-
-        {visibleStores.map((store) => (
-          <StoreCard
-            key={store.id}
-            store={store}
-            items={snap.items.filter((i) => i.store_id === store.id)}
-            isBoard={isBoard}
-            onAdd={async (names) => {
-              await run(() => api.addItems(token, store.id, names));
-            }}
-            onToggle={(item) => void run(() => api.setChecked(token, item.id, !item.checked))}
-            onMove={(item) => {
-                setAddingStoreInMove(false);
-                setMoveItem(item);
-              }}
-            onDeleteItem={(item) => void run(() => api.deleteItem(token, item.id))}
-            onShare={() => void doShare(store.name + " shopping list", storeLink(store.share_token ?? ""))}
-            onRename={() => {
-              setRenameStore(store);
-              setRenameValue(store.name);
-            }}
-            onDeleteStore={() => setDeleteStore(store)}
-            onClearChecked={() => setClearStore(store)}
-          />
-        ))}
-
-        {isBoard && (
-          <section className="card">
-            <h2>{snap.stores.length === 0 ? "Add your first store" : "Add Another Store"}</h2>
-            <div className="chips">
-              {STARTER_STORES.filter(
-                (n) => !snap.stores.some((s) => s.name.toLowerCase() === n.toLowerCase()),
-              ).map((n) => (
-                <button key={n} type="button" className="btn btn-chip" onClick={() => void addStoreNamed(n)}>
-                  ＋ {n}
-                </button>
-              ))}
-            </div>
-            <form
-              className="addrow"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void addStoreNamed(customStore).then(() => setCustomStore(""));
-              }}
-            >
-              <label className="sr-only" htmlFor="new-store">
-                New store name
-              </label>
-              <input
-                id="new-store"
-                className="input"
-                value={customStore}
-                onChange={(e) => setCustomStore(e.target.value)}
-                placeholder="Other store name"
-                autoComplete="off"
-              />
-              <button type="submit" className="btn btn-primary" disabled={!customStore.trim()}>
-                Add Store
-              </button>
-            </form>
-          </section>
-        )}
+        {body}
       </main>
-
-      {moveItem && (
-        <Modal title={"Move “" + moveItem.name + "” to which store?"} onClose={() => setMoveItem(null)}>
-          <p className="hint">Use this when the item was not found at this store.</p>
-          <div className="modal-list">
-            {snap.stores
-              .filter((s) => s.id !== moveItem.store_id)
-              .map((s) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  className="btn btn-target"
-                  onClick={() => {
-                    const it = moveItem;
-                    setMoveItem(null);
-                    void run(() => api.moveItem(token, it.id, s.id)).then((r) => {
-                      if (r) setBanner("Moved “" + it.name + "” to " + s.name + ".");
-                    });
-                  }}
-                >
-                  {s.name}
-                </button>
-              ))}
-            {!addingStoreInMove && (
-              <button
-                type="button"
-                className="btn btn-chip"
-                onClick={() => {
-                  setAddingStoreInMove(true);
-                  setNewStoreName("");
-                }}
-              >
-                ＋ New Store
-              </button>
-            )}
-          </div>
-          {addingStoreInMove && (
-            <NewStoreForm
-              value={newStoreName}
-              setValue={setNewStoreName}
-              onCancel={() => setAddingStoreInMove(false)}
-              onSave={async () => {
-                const it = moveItem;
-                const name = newStoreName.trim();
-                if (!name) return;
-                setAddingStoreInMove(false);
-                setMoveItem(null);
-                const added = await run(() => api.addStore(token, name));
-                if (added?.new_store_id) {
-                  const to = added.new_store_id;
-                  const r = await run(() => api.moveItem(token, it.id, to));
-                  if (r) setBanner("Moved “" + it.name + "” to " + name + ".");
-                }
-              }}
-            />
-          )}
-          <button
-            type="button"
-            className="btn btn-secondary btn-block"
-            onClick={() => {
-              setMoveItem(null);
-              setAddingStoreInMove(false);
-            }}
-          >
-            Cancel
-          </button>
-        </Modal>
-      )}
-
-      {renameStore && (
-        <Modal title="Rename store" onClose={() => setRenameStore(null)}>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const s = renameStore;
-              setRenameStore(null);
-              void run(() => api.renameStore(token, s.id, renameValue));
-            }}
-          >
-            <input
-              className="input input-block"
-              value={renameValue}
-              onChange={(e) => setRenameValue(e.target.value)}
-              aria-label="Store name"
-              autoFocus
-            />
-            <div className="modal-actions">
-              <button type="submit" className="btn btn-primary" disabled={!renameValue.trim()}>
-                Save Name
-              </button>
-              <button type="button" className="btn btn-secondary" onClick={() => setRenameStore(null)}>
-                Cancel
-              </button>
-            </div>
-          </form>
-        </Modal>
-      )}
-
-      {deleteStore && (
-        <Modal title={"Delete " + deleteStore.name + "?"} onClose={() => setDeleteStore(null)}>
-          <p>This removes the {deleteStore.name} heading and all items in it, for everyone.</p>
-          <div className="modal-actions">
-            <button
-              type="button"
-              className="btn btn-danger"
-              onClick={() => {
-                const s = deleteStore;
-                setDeleteStore(null);
-                void run(() => api.deleteStore(token, s.id));
-              }}
-            >
-              Yes, Delete Store
-            </button>
-            <button type="button" className="btn btn-secondary" onClick={() => setDeleteStore(null)}>
-              Cancel
-            </button>
-          </div>
-        </Modal>
-      )}
-
-      {clearStore && (
-        <Modal title="Clear crossed off items?" onClose={() => setClearStore(null)}>
-          <p>This removes the crossed off items from {clearStore.name}, for everyone.</p>
-          <div className="modal-actions">
-            <button
-              type="button"
-              className="btn btn-danger"
-              onClick={() => {
-                const s = clearStore;
-                setClearStore(null);
-                void run(() => api.clearChecked(token, s.id));
-              }}
-            >
-              Yes, Clear Them
-            </button>
-            <button type="button" className="btn btn-secondary" onClick={() => setClearStore(null)}>
-              Cancel
-            </button>
-          </div>
-        </Modal>
-      )}
     </>
-  );
-}
-
-function NewStoreForm({
-  value,
-  setValue,
-  onSave,
-  onCancel,
-}: {
-  value: string;
-  setValue: (v: string) => void;
-  onSave: () => void;
-  onCancel: () => void;
-}) {
-  return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        onSave();
-      }}
-    >
-      <input
-        className="input input-block"
-        value={value}
-        onChange={(e) => setValue(e.target.value)}
-        aria-label="New store name"
-        autoFocus
-      />
-      <div className="modal-actions">
-        <button type="submit" className="btn btn-primary" disabled={!value.trim()}>
-          Add Store
-        </button>
-        <button type="button" className="btn btn-secondary" onClick={onCancel}>
-          Cancel
-        </button>
-      </div>
-    </form>
   );
 }
 
@@ -852,8 +1315,10 @@ export default function App() {
     document.documentElement.dataset.size = size;
   }, [size]);
 
-  if (route.kind === "board" || route.kind === "store")
-    return <ListView key={route.kind + route.token} token={route.token} size={size} setSize={setSize} />;
+  if (route.kind === "board")
+    return <ListView key={route.token} token={route.token} storeId={route.storeId} size={size} setSize={setSize} />;
+  if (route.kind === "store") return <ListView key={"s" + route.token} token={route.token} size={size} setSize={setSize} />;
+  if (route.kind === "lists") return <MyLists size={size} setSize={setSize} />;
   if (route.kind === "unknown")
     return (
       <>
@@ -862,7 +1327,7 @@ export default function App() {
           <section className="card">
             <h1>Page not found</h1>
             <a className="btn btn-primary" href="#/">
-              Go to My Lists
+              Go to Home
             </a>
           </section>
         </main>
