@@ -218,3 +218,38 @@ h2 { font-size: 1.2rem; margin: 0 0 10px; }
 .modal-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
 .modal-actions .btn { flex: 1; }
 @media (min-width: 640px) { .modal-backdrop { align-items: center; } }
+
+/* Live button + Who's Here */
+.status-btn { cursor: pointer; min-height: 48px; font: inherit; font-weight: 700; font-size: 0.85rem; }
+.who h3 { font-size: 1.1rem; margin: 0 0 8px; }
+.who-section { border-top: 1px solid #e5e7eb; padding-top: 12px; margin-top: 12px; }
+.who-me { margin: 0; font-weight: 700; font-size: 1.1rem; }
+.field-label { display: block; font-weight: 700; margin: 10px 0 4px; }
+.people { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; }
+.person { border: 1px solid #e5e7eb; border-radius: 12px; padding: 12px; background: #fff; display: flex; flex-direction: column; gap: 10px; }
+.person-info { display: flex; flex-direction: column; gap: 2px; }
+.person-name { font-size: 1.2rem; font-weight: 800; }
+.person-store { color: var(--muted); font-size: 0.9rem; }
+.person-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.person-actions .btn { flex: 1 1 30%; min-height: 56px; }
+.btn-call { background: #065f46; color: #fff; }
+.btn-text { background: #fff; border-color: #065f46; color: #065f46; }
+.composer { border: 2px solid #dbeafe; border-radius: 12px; padding: 12px; margin-top: 12px; }
+.composer h3 { margin-bottom: 10px; }
+.msg-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.msg-item { padding: 8px 10px; background: #f9fafb; border-radius: 10px; }
+.msg-time { color: var(--muted); font-size: 0.85rem; }
+.msg-toast {
+  position: sticky; top: 0; z-index: 60;
+  margin: 10px 12px 0; padding: 14px 16px;
+  background: #fffbeb; border: 3px solid #d97706; border-radius: 14px;
+  box-shadow: 0 4px 14px rgba(0,0,0,0.15);
+  max-width: 760px;
+}
+@media (min-width: 790px) { .msg-toast { margin-left: auto; margin-right: auto; } }
+.msg-toast-text { font-size: 1.15rem; overflow-wrap: anywhere; }
+.msg-toast-actions { display: flex; gap: 10px; margin-top: 10px; }
+.msg-toast-actions .btn { flex: 1; }
+
+.fallback-dictation { display: flex; flex-direction: column; gap: 12px; }
+.fallback-textarea { min-height: 110px; resize: vertical; }

@@ -1,5 +1,5 @@
 // Browser Web Speech API helpers (SpeechRecognition / webkitSpeechRecognition),
-// including handling for iPhone/iPad Safari quirks.
+// including handling for iPhone/iPad Safari and Android Chrome quirks.
 
 export interface SpeechRecognitionResultLike {
   0: { transcript: string };
@@ -70,7 +70,13 @@ export function joinResults(results: ArrayLike<SpeechRecognitionResultLike>): { 
     const nAcc = norm(acc);
     const nT = norm(t);
     if (!r.isFinal) {
-      interim = nAcc && (nT === nAcc || nT.startsWith(nAcc + " ")) ? t.slice(prefixLength(t, acc)).trim() : t;
+      if (nAcc && nT === nAcc) {
+        interim = ""; // interim repeats the last final result (seen on Android Chrome)
+      } else if (nAcc && nT.startsWith(nAcc + " ")) {
+        interim = t.slice(prefixLength(t, acc)).trim(); // cumulative interim
+      } else {
+        interim = t;
+      }
       continue;
     }
     if (!acc) acc = t;

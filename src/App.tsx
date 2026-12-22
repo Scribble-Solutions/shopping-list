@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import "./App.css";
+import { LiveButton, MessageToast, WhoIsHere, displayName } from "./Presence";
+import type { ChatMessage, Person } from "./Presence";
+import { getPersonId, loadProfile, saveProfile } from "./lib/profile";
+import type { Profile } from "./lib/profile";
+import type { RealtimeChannel } from "@supabase/supabase-js";
 import { api, friendlyError } from "./lib/api";
 import type { Item, Snapshot, Store } from "./lib/api";
 import { isConfigured, supabase } from "./lib/supabase";
@@ -106,10 +111,12 @@ function Header({
   size,
   setSize,
   status,
+  statusNode,
 }: {
   size: TextSize;
   setSize: (s: TextSize) => void;
   status?: "live" | "connecting" | "offline";
+  statusNode?: ReactNode;
 }) {
   return (
     <header className="header">
@@ -117,7 +124,8 @@ function Header({
         <a className="brand" href="#/" aria-label="Shopping List home">
           🛒 Shopping List
         </a>
-        {status && (
+        {statusNode}
+        {!statusNode && status && (
           <span className={"status status-" + status} aria-live="polite">
             <span className="status-dot" aria-hidden="true" />
             {status === "live" ? "Live" : status === "connecting" ? "Connecting…" : "Offline"}
@@ -400,7 +408,8 @@ function VoicePanel({
   const [listening, setListening] = useState(false);
   const [lines, setLines] = useState<string[]>(() => loadVoiceDraft(storeId));
   const [current, setCurrent] = useState("");
-  const [msg, setMsg] = useState(supported ? "" : "Voice input is not available in this browser. Please type your items instead.");
+  const [msg, setMsg] = useState("");
+  const [fallbackText, setFallbackText] = useState("");
   const [saving, setSaving] = useState(false);
 
   const wantListen = useRef(false);
@@ -439,23 +448,48 @@ function VoicePanel({
     setCurrent(cur);
   };
 
+  const resetTranscript = () => {
+    priorLines.current = [];
+    skipDone.current = 0;
+    baseText.current = "";
+    sessionFinal.current = "";
+  };
+
+  /** Throw away the active recognition session and its buffered results, then start fresh if still listening. */
+  const discardSessionAndRestart = () => {
+    resetTranscript();
+    const rec = recRef.current;
+    recRef.current = null;
+    if (rec) {
+      // Detach handlers first so late results / finalizations from this session are ignored.
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.abort();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (wantListen.current) {
+      restarts.current = 0;
+      window.setTimeout(() => {
+        if (wantListen.current && !recRef.current) startSessionRef.current();
+      }, 200);
+    }
+  };
+
   const commitCurrent = () => {
     const cur = currentRef.current.trim();
     if (!cur) return;
     addLines([cur]);
     setCurrent("");
-    priorLines.current = [];
-    skipDone.current = 0;
-    baseText.current = "";
-    sessionFinal.current = "";
-    if (recRef.current) {
-      try {
-        recRef.current.stop(); // onend restarts if still listening
-      } catch {
-        /* ignore */
-      }
-    }
+    currentRef.current = "";
+    // Clear the recognizer buffer so the just-finished words cannot come back as a duplicate draft.
+    discardSessionAndRestart();
   };
+
+  const startSessionRef = useRef<() => void>(() => {});
 
   const startSession = useCallback(() => {
     const Ctor = getSpeechRecognition();
@@ -523,6 +557,7 @@ function VoicePanel({
       }, 400);
     }
   }, []);
+  startSessionRef.current = startSession;
 
   const startListening = () => {
     if (!supported) return;
@@ -605,8 +640,63 @@ function VoicePanel({
   return (
     <section className="card voice-panel" aria-label="Speak items">
       <h2>🎤 Speak Items for {storeName}</h2>
-      <p className="voice-instructions">Say an item, then say “next” for a new line. Tap Done when finished.</p>
+      {supported ? (
+        <p className="voice-instructions">Say an item, then say “next” for a new line. Tap Done when finished.</p>
+      ) : (
+        <div className="fallback-dictation">
+          <p className="voice-instructions">
+            Tap the microphone on your phone keyboard to speak items—say ‘next’ between items, then tap Add.
+          </p>
+          <label className="sr-only" htmlFor="fallback-dictate">
+            Speak or type items
+          </label>
+          <textarea
+            id="fallback-dictate"
+            className="input input-block fallback-textarea"
+            value={fallbackText}
+            onChange={(e) => setFallbackText(e.target.value)}
+            placeholder="e.g. milk next eggs next bread"
+            autoFocus
+            rows={3}
+          />
+          {fallbackText.trim() && (
+            <ol className="voice-lines" aria-label="Items to add">
+              {parseItems(fallbackText).map((l, i) => (
+                <li key={i} className="voice-line">
+                  <span className="voice-num">{i + 1}.</span>
+                  <span className="voice-text">{l}</span>
+                </li>
+              ))}
+            </ol>
+          )}
+          <div className="voice-actions">
+            <button
+              type="button"
+              className="btn btn-primary btn-big"
+              disabled={!fallbackText.trim() || saving}
+              onClick={async () => {
+                const names = parseItems(fallbackText);
+                if (names.length === 0) return;
+                setSaving(true);
+                try {
+                  await onAdd(names);
+                  setFallbackText("");
+                  onClose();
+                } finally {
+                  setSaving(false);
+                }
+              }}
+            >
+              Add
+            </button>
+            <button type="button" className="btn btn-secondary" onClick={cancel}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
 
+      {supported && (<>
       {listening ? (
         <div className="listening" role="status">
           <span className="pulse" aria-hidden="true" /> Listening…
@@ -658,6 +748,8 @@ function VoicePanel({
           Cancel
         </button>
       </div>
+      </>
+      )}
     </section>
   );
 }
@@ -1182,6 +1274,20 @@ function ListView({
   const [banner, setBanner] = useState("");
   const refreshTimer = useRef<number | null>(null);
 
+  // Who's Here (presence) + live messages
+  const [myPid] = useState(getPersonId);
+  const [profile, setProfile] = useState<Profile>(loadProfile);
+  const [people, setPeople] = useState<Person[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [toast, setToast] = useState<ChatMessage | null>(null);
+  const [whoOpen, setWhoOpen] = useState(false);
+  const [replyTo, setReplyTo] = useState<Person | null | undefined>(undefined);
+  const channelRef = useRef<RealtimeChannel | null>(null);
+  const rejoinTimer = useRef<number | null>(null);
+  const [rejoinTick, setRejoinTick] = useState(0);
+  const profileRef = useRef(profile);
+  profileRef.current = profile;
+
   const refresh = useCallback(async () => {
     try {
       const s = await api.get(token);
@@ -1223,21 +1329,109 @@ function ListView({
     }
   }, [snap, token]);
 
+  // Which store this person is looking at (name only, never a token).
+  let viewingStore = "";
+  if (snap) {
+    if (snap.scope === "store") viewingStore = snap.stores.find((x) => x.id === snap.focus_store_id)?.name ?? "";
+    else if (storeId) viewingStore = snap.stores.find((x) => x.id === storeId)?.name ?? "";
+    else viewingStore = "All stores";
+  }
+  const viewingRef = useRef(viewingStore);
+  viewingRef.current = viewingStore;
+
+  // Presence tracks are coalesced (at most one every ~1.2 s, latest state wins) so quick
+  // store switches or saving Your Info never hit Supabase's "presence rate limit".
+  const lastTrackAt = useRef(0);
+  const trackTimer = useRef<number | null>(null);
+  const subscribedRef = useRef(false);
+  const sendTrack = useCallback(() => {
+    const ch = channelRef.current;
+    if (!ch || !subscribedRef.current) return;
+    lastTrackAt.current = Date.now();
+    void ch.track({
+      pid: myPid,
+      name: profileRef.current.name.trim().slice(0, 40),
+      phone: profileRef.current.phone.trim().slice(0, 25),
+      store: viewingRef.current,
+    });
+  }, [myPid]);
+
+  const trackSelf = useCallback(() => {
+    if (trackTimer.current) return; // a trailing send is already scheduled
+    const wait = 1200 - (Date.now() - lastTrackAt.current);
+    if (wait <= 0) {
+      sendTrack();
+      return;
+    }
+    trackTimer.current = window.setTimeout(() => {
+      trackTimer.current = null;
+      sendTrack();
+    }, wait);
+  }, [sendTrack]);
+
+  useEffect(() => {
+    trackSelf();
+  }, [viewingStore, profile, trackSelf]);
+
   // Live updates: database triggers broadcast "changed" on board:<board_id>.
   const boardId = snap?.board_id;
   useEffect(() => {
     if (!supabase || !boardId) return;
     const client = supabase;
     setStatus("connecting");
-    const channel = client
-      .channel("board:" + boardId)
+    const channel = client.channel("board:" + boardId, {
+      config: { presence: { key: myPid }, broadcast: { self: false } },
+    });
+    channelRef.current = channel;
+    const readPeople = () => {
+      const state = channel.presenceState<{ pid: string; name?: string; phone?: string; store?: string }>();
+      const list: Person[] = [];
+      for (const key of Object.keys(state)) {
+        const meta = state[key][0];
+        if (!meta) continue;
+        list.push({
+          pid: meta.pid || key,
+          name: typeof meta.name === "string" ? meta.name : "",
+          phone: typeof meta.phone === "string" ? meta.phone : "",
+          store: typeof meta.store === "string" ? meta.store : "",
+        });
+      }
+      setPeople(list);
+    };
+    channel
       .on("broadcast", { event: "changed" }, () => scheduleRefresh())
+      .on("presence", { event: "sync" }, readPeople)
+      .on("presence", { event: "join" }, readPeople)
+      .on("presence", { event: "leave" }, readPeople)
+      .on("broadcast", { event: "chat" }, ({ payload }) => {
+        const m = payload as ChatMessage;
+        if (!m || typeof m.text !== "string" || m.fromPid === myPid) return;
+        if (m.toPid && m.toPid !== myPid) return; // direct message for someone else
+        const msg: ChatMessage = { ...m, text: m.text.slice(0, 200), fromName: String(m.fromName ?? "").slice(0, 40) };
+        setMessages((prev) => [...prev, msg].slice(-50));
+        setToast(msg);
+      })
       .subscribe((st) => {
         if (st === "SUBSCRIBED") {
           setStatus("live");
+          subscribedRef.current = true;
+          lastTrackAt.current = 0;
+          trackSelf();
           void refresh();
         } else if (st === "CHANNEL_ERROR" || st === "TIMED_OUT" || st === "CLOSED") {
+          if (channelRef.current === channel) subscribedRef.current = false;
           setStatus(navigator.onLine ? "connecting" : "offline");
+          // The server can drop a channel (e.g. presence rate limit). Rejoin so the
+          // Live button and Who's Here recover on their own.
+          if (channelRef.current === channel && navigator.onLine) {
+            if (rejoinTimer.current) window.clearTimeout(rejoinTimer.current);
+            rejoinTimer.current = window.setTimeout(() => {
+              if (channelRef.current !== channel) return;
+              void client.removeChannel(channel).finally(() => {
+                if (channelRef.current === channel || channelRef.current === null) setRejoinTick((t) => t + 1);
+              });
+            }, 3000);
+          }
         }
       });
     const wake = () => {
@@ -1257,6 +1451,13 @@ function ListView({
       if (document.visibilityState === "visible") void refresh();
     }, 15000);
     return () => {
+      channelRef.current = null;
+      subscribedRef.current = false;
+      if (rejoinTimer.current) window.clearTimeout(rejoinTimer.current);
+      if (trackTimer.current) {
+        window.clearTimeout(trackTimer.current);
+        trackTimer.current = null;
+      }
       void client.removeChannel(channel);
       document.removeEventListener("visibilitychange", wake);
       window.removeEventListener("focus", wake);
@@ -1265,7 +1466,7 @@ function ListView({
       window.removeEventListener("offline", offline);
       window.clearInterval(poll);
     };
-  }, [boardId, refresh, scheduleRefresh]);
+  }, [boardId, refresh, scheduleRefresh, myPid, trackSelf, rejoinTick]);
 
   async function run(fn: () => Promise<Snapshot>) {
     try {
@@ -1317,7 +1518,69 @@ function ListView({
 
   return (
     <>
-      <Header size={size} setSize={setSize} status={snap ? status : undefined} />
+      <Header
+        size={size}
+        setSize={setSize}
+        statusNode={
+          snap ? (
+            <LiveButton
+              status={status}
+              count={Math.max(people.length, 1)}
+              onClick={() => {
+                setReplyTo(undefined);
+                setWhoOpen(true);
+              }}
+            />
+          ) : undefined
+        }
+      />
+      {toast && (
+        <MessageToast
+          message={toast}
+          onDismiss={() => setToast(null)}
+          onReply={() => {
+            const from = people.find((p) => p.pid === toast.fromPid) ?? { pid: toast.fromPid, name: toast.fromName, phone: "", store: "" };
+            setReplyTo(toast.toPid ? from : null);
+            setToast(null);
+            setWhoOpen(true);
+          }}
+        />
+      )}
+      {whoOpen && (
+        <WhoIsHere
+          key={replyTo === undefined ? "list" : "reply-" + (replyTo?.pid ?? "all")}
+          people={people}
+          myPid={myPid}
+          profile={profile}
+          messages={messages}
+          connected={status === "live"}
+          initialComposeTo={replyTo}
+          onClose={() => {
+            setWhoOpen(false);
+            setReplyTo(undefined);
+          }}
+          onSaveProfile={(p) => {
+            setProfile(p);
+            saveProfile(p);
+            profileRef.current = p;
+          }}
+          onSend={(toPid, text) => {
+            const ch = channelRef.current;
+            if (!ch) return;
+            const msg: ChatMessage = {
+              id: crypto.randomUUID(),
+              fromPid: myPid,
+              fromName: displayName(profileRef.current),
+              toPid,
+              text,
+              at: Date.now(),
+            };
+            void ch.send({ type: "broadcast", event: "chat", payload: msg });
+            setMessages((prev) => [...prev, msg].slice(-50));
+            setBanner("Message sent.");
+          }}
+        />
+      )}
       {banner && <Banner message={banner} onClose={() => setBanner("")} />}
       <main className="page">
         {error && snap && (
@@ -1332,6 +1595,17 @@ function ListView({
 }
 
 export default function App() {
+  // Fresh open of the bare site URL (no hash at all): jump straight back to the last-used list.
+  // Tapping Home / the app title goes to "#/", which still shows the Home hub.
+  useEffect(() => {
+    if (window.location.hash !== "") return;
+    const active = loadActive();
+    const fallback = active ?? loadRecent()[0];
+    if (fallback && /^[A-Za-z0-9_-]{16,64}$/.test(fallback.token)) {
+      const target = (fallback.kind === "store" ? "#/s/" : "#/b/") + fallback.token;
+      window.location.replace(window.location.pathname + window.location.search + target);
+    }
+  }, []);
   const route = useRoute();
   const [size, setSizeState] = useState<TextSize>(loadTextSize);
   const setSize = (s: TextSize) => {
