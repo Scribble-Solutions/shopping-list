@@ -690,6 +690,7 @@ function StoreScreen({
   const [deleting, setDeleting] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState<Item | null>(null);
+  const [expandedItemId, setExpandedItemId] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const items = snap.items.filter((i) => i.store_id === store.id);
@@ -715,37 +716,63 @@ function StoreScreen({
   const backHref = isBoard && snap.board_token ? "#/b/" + snap.board_token : "#/";
 
   function renderItem(item: Item) {
+    const expanded = expandedItemId === item.id;
     return (
-      <li key={item.id} className={"item" + (item.checked ? " is-checked" : "")}>
-        <button
-          type="button"
-          className="item-toggle"
-          aria-pressed={item.checked}
-          aria-label={(item.checked ? "Uncross " : "Cross off ") + item.name}
-          onClick={() => void run(() => api.setChecked(token, item.id, !item.checked))}
-        >
-          <span className="checkbox" aria-hidden="true">
-            {item.checked ? "✓" : ""}
-          </span>
-          <span className="item-name">{item.name}</span>
-        </button>
-        <div className="item-buttons">
-          {!item.checked && (
-            <button
-              type="button"
-              className="btn btn-move"
-              onClick={() => {
-                setAddingStoreInMove(false);
-                setMoveItem(item);
-              }}
-            >
-              Move
-            </button>
-          )}
-          <button type="button" className="btn btn-secondary" aria-label={"Remove " + item.name} onClick={() => setConfirmRemove(item)}>
-            Remove
+      <li key={item.id} className={"item" + (item.checked ? " is-checked" : "") + (expanded ? " is-expanded" : "")}>
+        <div className="item-main">
+          <button
+            type="button"
+            className="check-btn"
+            aria-pressed={item.checked}
+            aria-label={(item.checked ? "Uncross " : "Cross off ") + item.name}
+            onClick={(e) => {
+              e.stopPropagation();
+              setExpandedItemId(null);
+              void run(() => api.setChecked(token, item.id, !item.checked));
+            }}
+          >
+            <span className="checkbox" aria-hidden="true">
+              {item.checked ? "✓" : ""}
+            </span>
+          </button>
+          <button
+            type="button"
+            className="item-toggle"
+            aria-expanded={expanded}
+            aria-label={item.name + (expanded ? ". Hide Move and Remove" : ". Show Move and Remove")}
+            onClick={() => setExpandedItemId(expanded ? null : item.id)}
+          >
+            <span className="item-name">{item.name}</span>
           </button>
         </div>
+        {expanded && (
+          <div className="item-buttons">
+            {!item.checked && (
+              <button
+                type="button"
+                className="btn btn-move"
+                onClick={() => {
+                  setExpandedItemId(null);
+                  setAddingStoreInMove(false);
+                  setMoveItem(item);
+                }}
+              >
+                Move
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-secondary"
+              aria-label={"Remove " + item.name}
+              onClick={() => {
+                setExpandedItemId(null);
+                setConfirmRemove(item);
+              }}
+            >
+              Remove
+            </button>
+          </div>
+        )}
       </li>
     );
   }
@@ -1268,14 +1295,14 @@ function ListView({
   } else if (snap.scope === "store") {
     const store = snap.stores.find((s) => s.id === snap.focus_store_id);
     body = store ? (
-      <StoreScreen token={token} store={store} snap={snap} isBoard={false} run={run} setBanner={setBanner} />
+      <StoreScreen key={store.id} token={token} store={store} snap={snap} isBoard={false} run={run} setBanner={setBanner} />
     ) : (
       <p className="error">This store is no longer available.</p>
     );
   } else if (storeId) {
     const store = snap.stores.find((s) => s.id === storeId);
     body = store ? (
-      <StoreScreen token={token} store={store} snap={snap} isBoard={true} run={run} setBanner={setBanner} />
+      <StoreScreen key={store.id} token={token} store={store} snap={snap} isBoard={true} run={run} setBanner={setBanner} />
     ) : (
       <>
         <p className="error">This store is no longer in this list.</p>

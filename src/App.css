@@ -158,11 +158,18 @@ h2 { font-size: 1.2rem; margin: 0 0 10px; }
 
 /* Items */
 .items { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; }
-.item { display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; border: 1px solid #e5e7eb; border-radius: 12px; padding: 6px; background: #fff; }
+.item { display: flex; flex-direction: column; gap: 6px; border: 1px solid #e5e7eb; border-radius: 12px; padding: 4px; background: #fff; }
+.item.is-expanded { border-color: var(--primary); background: #f5f8ff; box-shadow: 0 0 0 2px #dbeafe; }
+.item-main { display: flex; align-items: stretch; gap: 4px; }
+.check-btn {
+  flex: none; min-width: 60px; min-height: 60px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; border: 0; border-radius: 10px; cursor: pointer; padding: 4px;
+}
 .item-toggle {
-  flex: 1 1 200px;
-  min-height: 56px;
-  display: flex; align-items: center; gap: 14px;
+  flex: 1 1 auto;
+  min-height: 60px;
+  display: flex; align-items: center;
   background: transparent; border: 0; text-align: left; cursor: pointer; color: var(--text);
   padding: 6px 8px; border-radius: 10px;
 }
@@ -174,8 +181,8 @@ h2 { font-size: 1.2rem; margin: 0 0 10px; }
 .item.is-checked { background: #f9fafb; }
 .item.is-checked .item-name { text-decoration: line-through; color: #6b7280; }
 .item.is-checked .checkbox { background: #15803d; border-color: #15803d; color: #fff; }
-.item-buttons { display: flex; gap: 8px; align-items: stretch; margin-left: auto; }
-.item-buttons .btn { min-height: 52px; padding: 8px 14px; }
+.item-buttons { display: flex; gap: 10px; align-items: stretch; padding: 0 6px 6px 64px; }
+.item-buttons .btn { min-height: 56px; padding: 8px 18px; flex: 1; }
 .crossed-card { background: #fafafa; }
 .clear-btn { margin-top: 14px; width: 100%; }
 
